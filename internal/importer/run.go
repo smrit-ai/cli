@@ -2,11 +2,10 @@ package importer
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/smrit-ai/cli/internal/plan"
@@ -63,6 +62,7 @@ type RunEntry struct {
 	// BlankRowsSkipped is how many rows of a CSV had no value in any
 	// column and were left out.
 	BlankRowsSkipped int `json:"blank_rows_skipped"`
+	Held
 }
 
 // RunReport is a whole run.
@@ -90,6 +90,7 @@ const (
 	statusPending = "pending"
 	hashMismatch  = "The bytes Smrit received differ from the bytes sent."
 	noAnswer      = "Smrit gave no answer for this file."
+	editedSince   = "This document was edited in Smrit after this run wrote it, so the edit was kept and the file's links were not completed."
 )
 
 // runner is one run in progress.
@@ -168,7 +169,7 @@ func (r *runner) all() error {
 		}
 		// An id the run already holds is a link target before anything is
 		// sent; a workbook's is its describing document's.
-		if s, ok := r.st.Entries[e.Path]; ok && state.Done(s.Status) && s.ID != "" {
+		if s, ok := r.st.Entries[e.Path]; ok && (state.Done(s.Status) || s.Status == state.StatusExists) && s.ID != "" {
 			r.ix.ids[e.Path] = s.ID
 		}
 	}
@@ -210,6 +211,10 @@ func (r *runner) documents() error {
 		}
 		todo = append(todo, e)
 	}
+	todo, err := r.recover(todo)
+	if err != nil {
+		return err
+	}
 	res, err := previewAll(r.ctx, r.o.Route, todo, r.ix)
 	if err != nil {
 		return err
@@ -223,8 +228,12 @@ func (r *runner) documents() error {
 		}
 		o := &r.out[e.Index]
 		fillFromPreview(&o.Type, &o.Slug, &o.Title, &o.TypeFrom, &o.Similar, x.Item)
-		if action, reason := previewAction(x.Item); action == ActionRefused {
-			r.refuse(e, reason)
+		switch action, reason := previewAction(x.Item); action {
+		case ActionExists:
+			r.exists(e, x.Item.Match, reason, x.SHA256, x.Unlinked)
+			continue
+		case ActionRefused:
+			r.refuseHeld(e, reason, x.Item.Match)
 			continue
 		}
 		alive = append(alive, e)
@@ -266,6 +275,11 @@ func (r *runner) linkPass() error {
 		if state.Done(s.Status) && s.SourceSHA256 == e.SHA256 && r.ix.linksIntoPlan(e.Path) {
 			again = append(again, e)
 		}
+		if s.Status == state.StatusExists {
+			if err := r.heldLinks(e, s); err != nil {
+				r.refuse(e, err.Error())
+			}
+		}
 	}
 	for _, batch := range Batches(again) {
 		if err := r.commit(batch); err != nil {
@@ -275,9 +289,122 @@ func (r *runner) linkPass() error {
 	return nil
 }
 
+// heldLinks reports the links of a document that was already in Smrit. Its
+// links are as they were when it was matched, and nothing is written to it.
+func (r *runner) heldLinks(e plan.Entry, s state.EntryState) error {
+	data, err := readExact(e)
+	if err != nil {
+		return err
+	}
+	var stay []LinkFinding
+	for _, l := range r.ix.links[e.Path] {
+		if id, _ := r.ix.target(l.Resolved); id != "" && !l.External && slices.Contains(s.Unlinked, l.Resolved) {
+			stay = append(stay, LinkFinding{Path: e.Path, Target: capRunes(l.Target),
+				Reason: "Smrit already holds this file with this link as it was written, and nothing was written to it."})
+		}
+	}
+	if stay == nil {
+		_, stay, _ = rewriteLinks(data, e.Path, r.ix)
+	}
+	r.findings[e.Path] = stay
+	return nil
+}
+
+// recover finds the files an earlier try of this run sent and never heard
+// about, or could not finish, that Smrit holds exactly as they were sent. It
+// asks with the very bytes sent, links and all, so a document is taken for
+// this run's own only when it still says what this run wrote. It returns
+// the entries still to import. An older server answers with no match, and
+// every entry goes on as before.
+func (r *runner) recover(es []plan.Entry) ([]plan.Entry, error) {
+	bytesOf := map[string][]byte{}
+	var ask []plan.Entry
+	for _, e := range es {
+		s := r.st.Entries[e.Path]
+		if s.SentSHA256 == "" || s.SourceSHA256 != e.SHA256 || state.Done(s.Status) {
+			continue
+		}
+		data, err := readExact(e)
+		if err != nil {
+			continue
+		}
+		if body, _, _ := rewriteLinks(data, e.Path, r.ix.without(s.Unlinked)); hashOf(body) == s.SentSHA256 {
+			bytesOf[e.Path] = body
+			ask = append(ask, e)
+		}
+	}
+	found := map[string]bool{}
+	for _, batch := range Batches(ask) {
+		items, err := r.lookUp(batch, bytesOf)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range batch {
+			m, s := items[e.Path].Match, r.st.Entries[e.Path]
+			if !m.identical() {
+				continue
+			}
+			status := ""
+			switch {
+			case s.Status == state.StatusExists:
+				status = state.StatusExists
+			case s.ID == m.DocumentID && s.Revision == m.Revision:
+				status = state.StatusCreated
+			case s.Status != statusPending:
+			case e.OnMatch == "" && m.By == "name" && m.Revision == 1 && !m.EditedSinceImport:
+				status = state.StatusCreated
+			case e.OnMatch == plan.OnMatchOverwrite && m.DocumentID == e.DocumentID && m.Revision == e.BaseRevision+1:
+				status = state.StatusUpdated
+			case e.OnMatch == plan.OnMatchNew && m.By == "name":
+				// It may be the copy this run made or one from before. Either
+				// way another is not made, and it is not called this run's.
+				status = state.StatusExists
+			}
+			if status == "" {
+				continue
+			}
+			if status == state.StatusCreated && e.OnMatch == plan.OnMatchOverwrite {
+				status = state.StatusUpdated
+			}
+			found[e.Path] = true
+			r.ix.ids[e.Path] = m.DocumentID
+			if status == state.StatusExists {
+				_, reason := previewAction(items[e.Path])
+				r.exists(e, m, reason, s.SentSHA256, s.Unlinked)
+				continue
+			}
+			r.record(e, state.EntryState{Kind: e.Kind, SourceSHA256: e.SHA256, SentSHA256: s.SentSHA256, Unlinked: s.Unlinked,
+				Status: status, ID: m.DocumentID, Revision: m.Revision, Phase: r.st.Phase})
+		}
+	}
+	var rest []plan.Entry
+	for _, e := range es {
+		if !found[e.Path] {
+			rest = append(rest, e)
+		}
+	}
+	return rest, nil
+}
+
+// lookUp asks what Smrit holds of these bytes, with no choice made, and
+// writes nothing. A refusal of the whole batch is no answer.
+func (r *runner) lookUp(es []plan.Entry, bytesOf map[string][]byte) (map[string]PreviewItem, error) {
+	var ups []Upload
+	for _, e := range es {
+		ups = append(ups, uploadOf(e, bytesOf[e.Path]).withoutChoice())
+	}
+	items, err := previewItems(r.ctx, r.o.Route, es[0].Space, ups)
+	if errors.As(err, new(*RouteError)) {
+		return nil, nil
+	}
+	return items, err
+}
+
 // commit reads each file of batch, rewrites its links with the ids known
 // now and commits it. In the link pass a file whose rewritten bytes are the
-// ones already sent is not sent again.
+// ones already sent is not sent again, and any other names the document and
+// the revision this run last wrote, so a server that takes choices writes
+// over nothing else. What an older server is sent is as it always was.
 func (r *runner) commit(batch []plan.Entry) error {
 	if err := r.ctx.Err(); err != nil {
 		return err
@@ -285,7 +412,8 @@ func (r *runner) commit(batch []plan.Entry) error {
 	links := r.st.Phase == state.PhaseLinks
 	var ups []Upload
 	var sent []plan.Entry
-	hashes := map[string]string{}
+	bodies := map[string][]byte{}
+	unlinked := map[string][]string{}
 	for _, e := range batch {
 		data, err := readExact(e)
 		if err != nil {
@@ -298,16 +426,30 @@ func (r *runner) commit(batch []plan.Entry) error {
 		}
 		body, finds, _ := rewriteLinks(data, e.Path, r.ix)
 		r.findings[e.Path] = finds
-		h := sha256.Sum256(body)
-		hashes[e.Path] = hex.EncodeToString(h[:])
-		if links && hashes[e.Path] == r.st.Entries[e.Path].SentSHA256 {
+		prev := r.st.Entries[e.Path]
+		if links && hashOf(body) == prev.SentSHA256 {
 			continue
 		}
-		ups = append(ups, Upload{Path: e.Path, Data: body, Type: e.Type, Title: e.Title, Slug: e.Slug})
+		bodies[e.Path], unlinked[e.Path] = body, r.ix.unlinked(e.Path, false)
+		r.ix.text[e.Path] = textHash(body)
+		up := uploadOf(e, body)
+		if links {
+			up = up.withoutChoice()
+			if prev.Revision > 0 {
+				up.OnMatch, up.DocumentID, up.BaseRevision = plan.OnMatchOverwrite, prev.ID, prev.Revision
+			}
+		} else if !state.Done(prev.Status) {
+			// Kept before it is sent, so a resume knows what may be there if
+			// the answer never comes.
+			prev.Kind, prev.SourceSHA256, prev.SentSHA256, prev.Unlinked = e.Kind, e.SHA256, hashOf(body), unlinked[e.Path]
+			prev.Status, prev.Error, prev.Phase = statusPending, "", r.st.Phase
+			r.st.Entries[e.Path] = prev
+		}
+		ups = append(ups, up)
 		sent = append(sent, e)
 	}
-	if len(ups) == 0 {
-		return r.save()
+	if err := r.save(); err != nil || len(ups) == 0 {
+		return err
 	}
 	items, err := r.o.Route.Commit(r.ctx, batch[0].Space, ups)
 	if err != nil {
@@ -324,33 +466,120 @@ func (r *runner) commit(batch []plan.Entry) error {
 	for _, it := range items {
 		byPath[it.RelativePath] = it
 	}
+	done := func(e plan.Entry, status, id string, revision int) {
+		if prev := r.st.Entries[e.Path].Status; links && state.Done(prev) && (prev == state.StatusCreated || status == state.StatusUnchanged) {
+			status = prev
+		}
+		r.ix.ids[e.Path] = id
+		delete(r.ix.pending, e.Path)
+		r.record(e, state.EntryState{Kind: e.Kind, SourceSHA256: e.SHA256, SentSHA256: hashOf(bodies[e.Path]), Unlinked: unlinked[e.Path],
+			Status: status, ID: id, Revision: revision, Phase: r.st.Phase})
+	}
+	var again, refused []plan.Entry
 	for _, e := range sent {
 		it, ok := byPath[e.Path]
+		prev := r.st.Entries[e.Path]
+		msg := plainSentence(it.Error)
+		if msg == "" {
+			msg = "Smrit could not import this file."
+		}
 		switch {
 		case !ok:
 			r.fail(e, noAnswer)
-		case !state.Done(it.Status):
-			msg := plainSentence(it.Error)
-			if msg == "" {
-				msg = "Smrit could not import this file."
-			}
-			r.fail(e, msg)
-		case it.ReceivedSHA256 != hashes[e.Path]:
+		case state.Done(it.Status) && it.ReceivedSHA256 != hashOf(bodies[e.Path]):
 			r.failWithID(e, hashMismatch, it.DocumentID)
-		case it.DocumentID == "":
+		case state.Done(it.Status) && it.DocumentID == "":
 			r.fail(e, noAnswer)
+		case state.Done(it.Status):
+			done(e, it.Status, it.DocumentID, it.Revision)
+		case links && prev.Revision == 0 && it.SaysRevision && prev.Status == state.StatusCreated:
+			// The server that made this document said no revision, and this
+			// one refuses to write over it unnamed. A document is made at
+			// revision 1, so anything later is somebody else's.
+			prev.Revision = 1
+			r.st.Entries[e.Path] = prev
+			again = append(again, e)
+		case links && it.Match.identical() && it.Match.DocumentID == prev.ID:
+			done(e, prev.Status, prev.ID, it.Match.Revision)
+		case links && it.Match != nil:
+			r.fail(e, msg)
+			r.out[e.Index].Held = held(it.Match)
+		case links:
+			r.fail(e, msg)
+			refused = append(refused, e)
+			// The state it had is needed below, to tell why.
+			r.st.Entries[e.Path] = prev
+		case it.Match.identical():
+			r.exists(e, it.Match, msg, hashOf(bodies[e.Path]), unlinked[e.Path])
+		case it.Match != nil:
+			r.refuseHeld(e, msg, it.Match)
 		default:
-			status := it.Status
-			if prev := r.st.Entries[e.Path].Status; links && state.Done(prev) && (prev == state.StatusCreated || status == state.StatusUnchanged) {
-				status = prev
+			r.fail(e, msg)
+			if first := r.ix.copyOf(e, msg, sent); first != "" {
+				r.ix.same[e.Path] = first
 			}
-			r.ix.ids[e.Path] = it.DocumentID
-			delete(r.ix.pending, e.Path)
-			r.record(e, state.EntryState{Kind: e.Kind, SourceSHA256: e.SHA256, SentSHA256: hashes[e.Path],
-				Status: status, ID: it.DocumentID, Phase: r.st.Phase})
 		}
 	}
-	return r.save()
+	if len(refused) > 0 {
+		// Refused, the document may hold these bytes already, from a try
+		// whose answer was lost, or a person may have edited it since.
+		now, err := r.lookUp(refused, bodies)
+		if err != nil {
+			return err
+		}
+		for _, e := range refused {
+			prev, m := r.st.Entries[e.Path], now[e.Path].Match
+			switch {
+			case m == nil || m.DocumentID != prev.ID || prev.Revision == 0:
+				r.fail(e, r.out[e.Index].Error)
+			case m.identical():
+				done(e, prev.Status, prev.ID, m.Revision)
+			case m.Revision != prev.Revision:
+				r.fail(e, editedSince)
+				r.out[e.Index].Held = held(m)
+			default:
+				r.fail(e, r.out[e.Index].Error)
+			}
+		}
+	}
+	if err := r.save(); err != nil || len(again) == 0 {
+		return err
+	}
+	return r.commit(again)
+}
+
+// exists records a file whose text is a document's text today. Nothing is
+// written for it, and it is not this run's to retire, unless this run made
+// that document.
+func (r *runner) exists(e plan.Entry, m *Match, reason, sha string, unlinked []string) {
+	status := state.StatusExists
+	if prev := r.st.Entries[e.Path]; state.Done(prev.Status) && prev.ID == m.DocumentID {
+		status, reason = prev.Status, ""
+	}
+	r.ix.ids[e.Path] = m.DocumentID
+	delete(r.ix.pending, e.Path)
+	r.record(e, state.EntryState{Kind: e.Kind, SourceSHA256: e.SHA256, SentSHA256: sha, Unlinked: unlinked,
+		Status: status, ID: m.DocumentID, Revision: m.Revision, Error: reason, Phase: r.st.Phase})
+}
+
+// refuseHeld refuses a file and names the document that holds it, if one
+// does. A document this run made earlier stays the run's own: only the file
+// changed, and its record still says which bytes were imported.
+func (r *runner) refuseHeld(e plan.Entry, reason string, m *Match) {
+	prev := r.st.Entries[e.Path]
+	r.refuse(e, reason)
+	if m == nil {
+		return
+	}
+	r.ix.ids[e.Path] = m.DocumentID
+	delete(r.ix.pending, e.Path)
+	s := r.st.Entries[e.Path]
+	s.ID = m.DocumentID
+	r.record(e, s)
+	r.out[e.Index].Held = held(m)
+	if state.Done(prev.Status) {
+		r.st.Entries[e.Path] = prev
+	}
 }
 
 func (r *runner) refuse(e plan.Entry, reason string) {
@@ -362,14 +591,18 @@ func (r *runner) fail(e plan.Entry, reason string) { r.failWithID(e, reason, "")
 // failWithID marks e failed. The id Smrit gave, or the one the run held, is
 // kept for a person to find the document by; a failed entry is never done.
 // A link to it uses that id: the document is in Smrit, whatever it holds.
+// What the run last sent stays on record too, so a resume can tell whether
+// the document is still as this run wrote it.
 func (r *runner) failWithID(e plan.Entry, reason, id string) {
+	prev := r.st.Entries[e.Path]
 	if id == "" {
-		id = r.st.Entries[e.Path].ID
+		id = prev.ID
 	}
 	if id != "" {
 		r.ix.ids[e.Path] = id
 	}
-	r.record(e, state.EntryState{Kind: e.Kind, SourceSHA256: e.SHA256, Status: state.StatusFailed, ID: id, Error: reason, Phase: r.st.Phase})
+	r.record(e, state.EntryState{Kind: e.Kind, SourceSHA256: e.SHA256, SentSHA256: prev.SentSHA256, Unlinked: prev.Unlinked,
+		Status: state.StatusFailed, ID: id, Revision: prev.Revision, Error: reason, Phase: r.st.Phase})
 }
 
 func (r *runner) record(e plan.Entry, s state.EntryState) {

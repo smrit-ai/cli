@@ -343,6 +343,9 @@ func TestNotDoneIsLeftAndNeverZipped(t *testing.T) {
 	// A workbook Smrit already had counts as done, but holds no id.
 	write(t, root, "tasks.csv", "a,b\n")
 	f.imported("tasks.csv", "a,b\n", state.StatusExists, "")
+	// A document Smrit already had is not this run's, id or not.
+	write(t, root, "exists.md", "e")
+	f.imported("exists.md", "e", state.StatusExists, "DocEEEEEEEEEEEEEEEEEE")
 	// In the plan with no record in the run.
 	write(t, root, "norecord.md", "n")
 	f.run.Plan.Entries = append(f.run.Plan.Entries, plan.PlanEntry{Path: "norecord.md", Kind: "document"})
@@ -353,7 +356,7 @@ func TestNotDoneIsLeftAndNeverZipped(t *testing.T) {
 	if !slices.Equal(rep.Zipped, []string{"ok.md"}) {
 		t.Fatalf("report: %+v", rep)
 	}
-	for _, p := range []string{"failed.md", "skipped.md", "refused.md", "noid.md", "tasks.csv", "norecord.md"} {
+	for _, p := range []string{"failed.md", "skipped.md", "refused.md", "noid.md", "tasks.csv", "exists.md", "norecord.md"} {
 		if leftReason(rep, p) == "" {
 			t.Errorf("%s is left with a reason: %+v", p, rep.Left)
 		}
@@ -361,7 +364,7 @@ func TestNotDoneIsLeftAndNeverZipped(t *testing.T) {
 	if leftReason(rep, "unplanned.md") != "" {
 		t.Errorf("a file outside the plan is not reported: %+v", rep.Left)
 	}
-	for _, p := range []string{"failed.md", "skipped.md", "refused.md", "noid.md", "tasks.csv", "norecord.md", "unplanned.md"} {
+	for _, p := range []string{"failed.md", "skipped.md", "refused.md", "noid.md", "tasks.csv", "exists.md", "norecord.md", "unplanned.md"} {
 		if !exists(t, filepath.Join(root, p)) {
 			t.Errorf("%s was removed", p)
 		}

@@ -1,7 +1,6 @@
 package importer
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"slices"
 	"strings"
@@ -25,6 +25,7 @@ const (
 	ActionUpdate    = "update"
 	ActionUnchanged = "unchanged"
 	ActionRefused   = "refused"
+	ActionExists    = "exists"
 )
 
 // Org is the organization the report is about.
@@ -45,6 +46,9 @@ type ReportEntry struct {
 	// BlankRowsSkipped is how many rows of a CSV had no value in any
 	// column and would be left out.
 	BlankRowsSkipped int `json:"blank_rows_skipped"`
+	// ID is the document in Smrit that holds the file, when one does.
+	ID string `json:"id,omitempty"`
+	Held
 }
 
 // Report is the whole dry run.
@@ -55,6 +59,7 @@ type Report struct {
 	WouldCreate  int           `json:"would_create"`
 	WouldUpdate  int           `json:"would_update"`
 	Unchanged    int           `json:"unchanged"`
+	Exists       int           `json:"exists"`
 }
 
 // Tools is the MCP side the dry run needs.
@@ -138,13 +143,22 @@ type previewed struct {
 	Entry   plan.Entry
 	Item    PreviewItem
 	Refused string
+	// SHA256 is the hash of the bytes previewed, and Unlinked the plan files
+	// they still named by path.
+	SHA256   string
+	Unlinked []string
+	text     string
 }
 
+// choiceUnknown is a file whose plan entry makes a choice, on a server from
+// before choices. Sent without it, that server might write over a document.
+const choiceUnknown = "This Smrit server does not take on_match yet, so this file was not sent."
+
 // previewBatch reads each file of batch, checking its bytes against the
-// rescan, and previews those it could read, through rewrite when it is not
-// nil. A refusal of the whole batch by the route refuses each file; any
-// other failure is returned.
-func previewBatch(ctx context.Context, route Previewer, batch []plan.Entry, rewrite func(plan.Entry, []byte) []byte) ([]previewed, error) {
+// rescan, and previews those it could read, with their links rewritten when
+// ix is not nil. A refusal of the whole batch by the route refuses each
+// file; any other failure is returned.
+func previewBatch(ctx context.Context, route Previewer, batch []plan.Entry, ix *linkIndex) ([]previewed, error) {
 	out := make([]previewed, len(batch))
 	var ups []Upload
 	var sent []int
@@ -155,19 +169,41 @@ func previewBatch(ctx context.Context, route Previewer, batch []plan.Entry, rewr
 			out[i].Refused = err.Error()
 			continue
 		}
-		if rewrite != nil {
-			data = rewrite(e, data)
+		if ix != nil {
+			data, _, _ = rewriteLinks(data, e.Path, ix)
 		}
-		ups = append(ups, Upload{Path: e.Path, Data: data, Type: e.Type, Title: e.Title, Slug: e.Slug})
+		out[i].SHA256, out[i].text = hashOf(data), textHash(data)
+		ups = append(ups, uploadOf(e, data))
 		sent = append(sent, i)
 	}
 	if len(ups) == 0 {
 		return out, nil
 	}
-	items, err := route.Preview(ctx, batch[0].Space, ups)
+	byPath, err := previewItems(ctx, route, batch[0].Space, ups)
+	choiceRefused := ""
+	var re *RouteError
+	if errors.As(err, &re) && re.Status == http.StatusUnprocessableEntity && slices.ContainsFunc(ups, func(u Upload) bool { return u.OnMatch != "" }) {
+		// A server from before choices refuses the whole batch for one. Asked
+		// without them, its answer says which server it is, and the files
+		// that make no choice still get theirs.
+		plain := make([]Upload, len(ups))
+		for i, u := range ups {
+			plain[i] = u.withoutChoice()
+		}
+		again, err2 := previewItems(ctx, route, batch[0].Space, plain)
+		if err2 == nil {
+			byPath, err, choiceRefused = again, nil, choiceUnknown
+			for _, it := range again {
+				if it.SaysMatch {
+					choiceRefused = re.Msg
+				}
+			}
+		} else if !errors.As(err2, new(*RouteError)) {
+			return nil, err2
+		}
+	}
 	if err != nil {
-		var re *RouteError
-		if !errors.As(err, &re) {
+		if re == nil {
 			return nil, err
 		}
 		for _, i := range sent {
@@ -175,26 +211,67 @@ func previewBatch(ctx context.Context, route Previewer, batch []plan.Entry, rewr
 		}
 		return out, nil
 	}
+	var stale []Upload
+	for n, i := range sent {
+		it, ok := byPath[out[i].Entry.Path]
+		switch {
+		case ups[n].OnMatch != "" && choiceRefused != "":
+			out[i].Refused = choiceRefused
+		case !ok:
+			out[i].Refused = noAnswer
+		default:
+			out[i].Item = it
+			if action, _ := previewAction(it); action == ActionRefused && it.Match == nil && ups[n].OnMatch == plan.OnMatchOverwrite {
+				stale = append(stale, ups[n].withoutChoice())
+			}
+		}
+	}
+	if len(stale) == 0 {
+		return out, nil
+	}
+	// A refused overwrite says nothing of the document as it is now. It may
+	// already say what the file says, as it does when a plan is run twice.
+	now, err := previewItems(ctx, route, batch[0].Space, stale)
+	if err != nil {
+		if errors.As(err, new(*RouteError)) {
+			return out, nil
+		}
+		return nil, err
+	}
+	for i := range out {
+		m, e := now[out[i].Entry.Path].Match, out[i].Entry
+		if m == nil || m.DocumentID != e.DocumentID {
+			continue
+		}
+		if m.identical() {
+			out[i].Item.Match, out[i].Item.Reason = m, now[e.Path].Reason
+		} else if m.Revision != e.BaseRevision {
+			out[i].Item.Match = m
+		}
+	}
+	return out, nil
+}
+
+func previewItems(ctx context.Context, route Previewer, space string, ups []Upload) (map[string]PreviewItem, error) {
+	items, err := route.Preview(ctx, space, ups)
+	if err != nil {
+		return nil, err
+	}
 	byPath := map[string]PreviewItem{}
 	for _, it := range items {
 		byPath[it.RelativePath] = it
 	}
-	for _, i := range sent {
-		it, ok := byPath[out[i].Entry.Path]
-		if !ok {
-			out[i].Refused = "Smrit gave no answer for this file."
-			continue
-		}
-		out[i].Item = it
-	}
-	return out, nil
+	return byPath, nil
 }
 
 // previewAll previews docs batch by batch and learns from the answers the
 // id of every document already in Smrit, and which will be created. Then it
 // previews again, with links rewritten, only the files whose bytes that
-// rewrite changes, and keeps that second answer: what a file is reported to
-// do is what the bytes the import sends will do.
+// rewrite changes, and keeps that answer: what a file is reported to do is
+// what the bytes the import sends will do. An answer may name a document
+// for a file that had none, which changes the files linking to it, so this
+// goes on until no file's bytes change. A file Smrit already holds as it is
+// on disk is settled at once: nothing will be sent for it.
 func previewAll(ctx context.Context, route Previewer, docs []plan.Entry, ix *linkIndex) ([]previewed, error) {
 	var all []previewed
 	for _, batch := range Batches(docs) {
@@ -205,56 +282,102 @@ func previewAll(ctx context.Context, route Previewer, docs []plan.Entry, ix *lin
 		if err != nil {
 			return nil, err
 		}
+		for i := range res {
+			res[i].Unlinked = ix.unlinked(res[i].Entry.Path, true)
+		}
 		all = append(all, res...)
 	}
 	at := map[string]int{}
+	var order []plan.Entry
 	for i, x := range all {
 		at[x.Entry.Path] = i
-		if x.Refused != "" {
-			continue
-		}
-		switch action, _ := previewAction(x.Item); {
-		case action == ActionCreate:
-			ix.pending[x.Entry.Path] = true
-		case action != ActionRefused && x.Item.DocumentID != "":
-			ix.ids[x.Entry.Path] = x.Item.DocumentID
-		}
+		order = append(order, x.Entry)
+		ix.text[x.Entry.Path] = x.text
 	}
-	var again []plan.Entry
-	for i, x := range all {
-		if action, _ := previewAction(x.Item); x.Refused != "" || action == ActionRefused || !ix.linksIntoPlan(x.Entry.Path) {
-			continue
-		}
-		data, err := readExact(x.Entry)
-		if err != nil {
-			all[i].Refused = err.Error()
-			continue
-		}
-		if body, _, _ := rewriteLinks(data, x.Entry.Path, ix); !bytes.Equal(body, data) {
-			again = append(again, x.Entry)
-		}
+	for _, x := range all {
+		ix.learn(x, order)
 	}
-	rewrite := func(e plan.Entry, data []byte) []byte {
-		body, _, _ := rewriteLinks(data, e.Path, ix)
-		return body
-	}
-	for _, batch := range Batches(again) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	// Each round but the last gives a file an id, so this many are enough.
+	for range docs {
+		var again []plan.Entry
+		for i, x := range all {
+			action, _ := previewAction(x.Item)
+			path := x.Entry.Path
+			if x.Refused != "" || action == ActionExists || !ix.linksIntoPlan(path) ||
+				(action == ActionRefused && x.Item.Match == nil && ix.same[path] == "") {
+				continue
+			}
+			data, err := readExact(x.Entry)
+			if err != nil {
+				all[i].Refused = err.Error()
+				continue
+			}
+			if body, _, _ := rewriteLinks(data, path, ix); hashOf(body) != x.SHA256 {
+				again = append(again, x.Entry)
+			}
 		}
-		res, err := previewBatch(ctx, route, batch, rewrite)
-		if err != nil {
-			return nil, err
+		if len(again) == 0 {
+			break
 		}
-		for _, x := range res {
-			all[at[x.Entry.Path]] = x
+		var changed []previewed
+		for _, batch := range Batches(again) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			res, err := previewBatch(ctx, route, batch, ix)
+			if err != nil {
+				return nil, err
+			}
+			for i := range res {
+				res[i].Unlinked = ix.unlinked(res[i].Entry.Path, false)
+			}
+			changed = append(changed, res...)
+		}
+		for _, x := range changed {
+			was := &all[at[x.Entry.Path]]
+			if x.Refused == "" && x.Item.Match == nil && was.Item.Match != nil && x.Entry.OnMatch == "" {
+				// The file as it is on disk is held, by a document that has
+				// since changed. Rewriting its links does not settle that.
+				x.Item = was.Item
+			}
+			*was = x
+			ix.text[x.Entry.Path] = x.text
+		}
+		for _, x := range changed {
+			ix.learn(x, order)
 		}
 	}
 	return all, nil
 }
 
+// learn takes from a file's preview the id a link to it becomes, or that it
+// will have one, or the file that stands in for it.
+func (ix *linkIndex) learn(x previewed, order []plan.Entry) {
+	path := x.Entry.Path
+	delete(ix.pending, path)
+	delete(ix.same, path)
+	if x.Refused != "" {
+		return
+	}
+	action, reason := previewAction(x.Item)
+	switch {
+	case x.Item.Match != nil:
+		ix.ids[path] = x.Item.Match.DocumentID
+	case action == ActionCreate:
+		delete(ix.ids, path)
+		ix.pending[path] = true
+	case action == ActionRefused:
+		if first := ix.copyOf(x.Entry, reason, order); first != "" {
+			ix.same[path] = first
+		}
+	case x.Item.DocumentID != "":
+		ix.ids[path] = x.Item.DocumentID
+	}
+}
+
 // previewAction is what a preview item says will happen, with its reason as
-// one plain sentence.
+// one plain sentence. A file refused because a document says the same today
+// is not refused here: it is already in Smrit.
 func previewAction(it PreviewItem) (action, reason string) {
 	switch it.Action {
 	case "create":
@@ -265,6 +388,9 @@ func previewAction(it PreviewItem) (action, reason string) {
 		action = ActionUnchanged
 	default:
 		action = ActionRefused
+		if it.Match.identical() {
+			action = ActionExists
+		}
 		if it.Reason == "" {
 			it.Reason = "Smrit would not import this file."
 		}
@@ -326,6 +452,12 @@ func DryRun(ctx context.Context, in Input) (Report, error) {
 		it := x.Item
 		r.Action, r.Reason = previewAction(it)
 		fillFromPreview(&r.Type, &r.Slug, &r.Title, &r.TypeFrom, &r.Similar, it)
+		if it.Match != nil {
+			r.ID = it.Match.DocumentID
+		}
+		if r.Action == ActionRefused {
+			r.Held = held(it.Match)
+		}
 	}
 	for _, r := range out {
 		switch r.Action {
@@ -337,6 +469,8 @@ func DryRun(ctx context.Context, in Input) (Report, error) {
 			rep.WouldUpdate++
 		case ActionUnchanged:
 			rep.Unchanged++
+		case ActionExists:
+			rep.Exists++
 		}
 	}
 	rep.Entries = out

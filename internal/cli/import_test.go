@@ -28,6 +28,8 @@ type importFake struct {
 	// duplicate refuses every create_document as a name already taken.
 	duplicate bool
 	tools     []string
+	// previewBody answers every preview when it is set.
+	previewBody string
 }
 
 func newImportFake(t *testing.T) (*importFake, *httptest.Server) {
@@ -51,6 +53,10 @@ func newImportFake(t *testing.T) (*importFake, *httptest.Server) {
 					got = strings.Repeat("0", 64)
 				}
 				io.WriteString(w, `{"items":[{"relative_path":"a.md","status":"created","document_id":"DocAAAAAAAAAAAAAAAAAA","received_sha256":"`+got+`"}]}`)
+				return
+			}
+			if f.previewBody != "" {
+				io.WriteString(w, f.previewBody)
 				return
 			}
 			io.WriteString(w, `{"items":[{"relative_path":"a.md","action":"create","slug":"a","type":"decision","title":"A"},{"relative_path":"b.md","action":"rejected","reason":"The file is empty."}]}`)
@@ -364,5 +370,84 @@ func TestImportTextCountsBlankRowsSkipped(t *testing.T) {
 	}}}.String()
 	if !strings.Contains(dry, "t.csv  workbook  create  (1 blank row skipped)") {
 		t.Fatalf("%s", dry)
+	}
+}
+
+const (
+	heldSame = `{"relative_path":"a.md","action":"rejected","reason":"Smrit already holds this as \"A\" (smrit.ai/d/DocHHHHHHHHHHHHHHHHHH).","similar":[],
+		"match":{"document_id":"DocHHHHHHHHHHHHHHHHHH","title":"A","revision":2,"by":"name","matched_revision":2,"edited_since_import":false,"archived":false}}`
+	heldDiffers = `{"relative_path":"b.md","action":"rejected","reason":"Smrit already holds this as \"B\" (smrit.ai/d/DocJJJJJJJJJJJJJJJJJJ).","similar":[],
+		"match":{"document_id":"DocJJJJJJJJJJJJJJJJJJ","title":"B","revision":4,"by":"text","matched_revision":1,"edited_since_import":true,"archived":true}}`
+	oneDoc = `[{"path":"a.md","kind":"document","space":"engineering","type":"decision"}]`
+)
+
+// Every file already in Smrit is a success, and nothing is sent.
+func TestImportEveryFileAlreadyInSmritExits0(t *testing.T) {
+	f, srv := newImportFake(t)
+	f.previewBody = `{"items":[` + heldSame + `]}`
+	svc := setup(t, srv, prof("acme", orgID))
+	plan := writePlan(t, oneDoc, map[string]string{"a.md": "# A\n"})
+	code, out, errs := runCmd(t, svc, "--json=false", "import", plan)
+	if code != ExitOK || !strings.Contains(out, "a.md  document  exists  DocHHHHHHHHHHHHHHHHHH: Smrit already holds this as \"A\"") ||
+		!strings.Contains(out, "0 created, 0 updated, 0 unchanged, 1 already in Smrit, 0 failed, 0 refused, 0 skipped.") {
+		t.Fatalf("exit %d: %s %s", code, out, errs)
+	}
+	code, out, _ = runCmd(t, svc, "--json=false", "import", plan, "--dry-run")
+	if code != ExitOK || !strings.Contains(out, "0 would be created, 0 updated, 0 unchanged, 1 already in Smrit, 0 refused. Nothing was written.") {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	for _, p := range f.paths {
+		if strings.HasSuffix(p, "/import") {
+			t.Fatalf("committed: %v", f.paths)
+		}
+	}
+	if slices.Contains(f.tools, "create_document") {
+		t.Fatal("a second run wrote an import map")
+	}
+}
+
+// A changed file is refused with what to do about it, and with nothing else
+// left to import the whole run is a refusal.
+func TestImportChangedFileExits4AndPrintsTheChoices(t *testing.T) {
+	f, srv := newImportFake(t)
+	f.previewBody = `{"items":[` + heldSame + "," + heldDiffers + `]}`
+	svc := setup(t, srv, prof("acme", orgID))
+	plan := writePlan(t, twoDocs, map[string]string{"a.md": "# A\n", "b.md": "# B\n"})
+	for _, extra := range [][]string{nil, {"--dry-run"}} {
+		code, out, errs := runCmd(t, svc, append([]string{"--json=false", "import", plan}, extra...)...)
+		if code != ExitRefused {
+			t.Fatalf("exit %d: %s %s", code, out, errs)
+		}
+		for _, want := range []string{
+			"b.md  document  refused",
+			"  document: smrit.ai/d/DocJJJJJJJJJJJJJJJJJJ, now at revision 4\n",
+			"  edited in Smrit since it was imported: yes\n",
+			"  archived: yes\n",
+			`  to import it as a new document, add to its plan entry: "on_match": "new"` + "\n",
+			`  to overwrite that document, add to its plan entry: "on_match": "overwrite", "document_id": "DocJJJJJJJJJJJJJJJJJJ", "base_revision": 4` + "\n",
+			"  overwrite works only on a document in the space the file is imported into\n",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("%v output lacks %q:\n%s", extra, want, out)
+			}
+		}
+		code, out, _ = runCmd(t, svc, append([]string{"import", plan}, extra...)...)
+		var rep struct {
+			Entries []struct {
+				Match *struct {
+					Link   string `json:"link"`
+					Edited bool   `json:"edited_since_import"`
+				} `json:"match"`
+				Choices []map[string]any `json:"choices"`
+			} `json:"entries"`
+		}
+		if err := json.Unmarshal([]byte(out), &rep); err != nil || code != ExitRefused {
+			t.Fatalf("%v %d %s", err, code, out)
+		}
+		b := rep.Entries[1]
+		if rep.Entries[0].Match != nil || b.Match == nil || b.Match.Link != "smrit.ai/d/DocJJJJJJJJJJJJJJJJJJ" || !b.Match.Edited ||
+			len(b.Choices) != 2 || len(b.Choices[0]) != 1 || b.Choices[1]["base_revision"] != float64(4) {
+			t.Fatalf("%s", out)
+		}
 	}
 }

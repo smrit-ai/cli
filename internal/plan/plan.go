@@ -38,7 +38,20 @@ type PlanEntry struct {
 	Columns  []Column `json:"columns,omitempty"`
 	Name     string   `json:"name,omitempty"`
 	Scope    string   `json:"scope,omitempty"`
+	// OnMatch is what to do with a document Smrit already holds: new
+	// imports it as a new document, overwrite writes a new revision of
+	// DocumentID, read at BaseRevision. Empty means import it only if Smrit
+	// does not hold it.
+	OnMatch      string `json:"on_match,omitempty"`
+	DocumentID   string `json:"document_id,omitempty"`
+	BaseRevision int    `json:"base_revision,omitempty"`
 }
+
+// The choices of OnMatch.
+const (
+	OnMatchNew       = "new"
+	OnMatchOverwrite = "overwrite"
+)
 
 // Plan is a loaded plan. Root is absolute.
 type Plan struct {

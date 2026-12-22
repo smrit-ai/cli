@@ -43,7 +43,19 @@ go install github.com/smrit-ai/cli/cmd/smrit@latest
 2. An agent, or you, writes a plan: which files become documents, workbooks or objects, in which space, with which type.
 3. `smrit import <plan> --dry-run` shows what would happen, in your organization, and writes nothing.
 4. `smrit import <plan>` does it, and can be resumed if it stops part way.
+   A document Smrit already holds is not written again. A file that says what the document says today is reported as `exists`, and counts as done. A file that differs is refused, with the document's link and the two choices below.
 5. `smrit retire <run>` removes the originals that are now safely in Smrit, and only with `--apply`.
+
+### When Smrit already holds a file
+
+Without a choice, a file is imported only if Smrit does not hold it. To decide otherwise, add to its plan entry:
+
+| Fields | What happens |
+|---|---|
+| `"on_match": "new"` | It is imported as a new document beside the one already there. Take the field out afterwards: each new run of the plan makes another. |
+| `"on_match": "overwrite", "document_id": "...", "base_revision": N` | It becomes a new revision of that document, in the same space, unless the document has changed since revision N. The earlier text stays in its history. |
+
+The refusal prints both, filled in. A choice is for one file; there is none for a whole run. While an import runs, a document it wrote and a person then edited keeps the edit: the file is reported as failed. A server that does not take these fields yet refuses the files that carry them, and imports the rest as before.
 
 ## What it will not do
 
@@ -67,7 +79,7 @@ go install github.com/smrit-ai/cli/cmd/smrit@latest
 | 1 | The command ran but some items failed or were skipped. |
 | 2 | The command line was wrong: an unknown command or flag, or a missing argument. |
 | 3 | There is no usable sign in; run `smrit login`. |
-| 4 | The request was refused, by the server (permissions or limits) or by smrit (a folder it will not scan, or an import plan in which every entry is refused). |
+| 4 | The request was refused, by the server (permissions or limits) or by smrit (a folder it will not scan, or an import plan in which every entry not already in Smrit is refused). |
 | 5 | The server could not be reached or failed; try again later. |
 | 6 | This version of smrit is too old for the server; install a newer release. |
 

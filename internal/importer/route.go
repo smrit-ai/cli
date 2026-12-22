@@ -33,6 +33,24 @@ type Upload struct {
 	Type  string
 	Title string
 	Slug  string
+	// The plan's choice for a file Smrit already holds. Sent only when set:
+	// a server from before choices refuses a field it does not know.
+	OnMatch      string
+	DocumentID   string
+	BaseRevision int
+}
+
+// Match is the document that already holds a refused file.
+type Match struct {
+	DocumentID string `json:"document_id"`
+	Title      string `json:"title"`
+	// Revision is the document's current revision, MatchedRevision the
+	// newest one holding the file's text, or null.
+	Revision          int    `json:"revision"`
+	By                string `json:"by"` // name, text
+	MatchedRevision   *int   `json:"matched_revision"`
+	EditedSinceImport bool   `json:"edited_since_import"`
+	Archived          bool   `json:"archived"`
 }
 
 // Similar is a visible document with the same base slug that an import would
@@ -55,6 +73,21 @@ type PreviewItem struct {
 	ReceivedSHA256 string    `json:"received_sha256"`
 	DocumentID     string    `json:"document_id"`
 	Similar        []Similar `json:"similar"`
+	Match          *Match    `json:"match"`
+	// SaysMatch is whether the answer had a match, even a null one: only a
+	// server that takes choices sends it.
+	SaysMatch bool `json:"-"`
+}
+
+func (p *PreviewItem) UnmarshalJSON(b []byte) error {
+	type plain PreviewItem
+	var key struct{ Match json.RawMessage }
+	if err := json.Unmarshal(b, (*plain)(p)); err != nil {
+		return err
+	}
+	json.Unmarshal(b, &key)
+	p.SaysMatch = key.Match != nil
+	return nil
 }
 
 // CommitItem is what a commit did with one file.
@@ -62,8 +95,25 @@ type CommitItem struct {
 	RelativePath   string `json:"relative_path"`
 	Status         string `json:"status"` // created, updated, unchanged, failed
 	DocumentID     string `json:"document_id"`
+	Revision       int    `json:"revision"`
 	Error          string `json:"error"`
 	ReceivedSHA256 string `json:"received_sha256"`
+	Match          *Match `json:"match"`
+	// SaysRevision is whether the answer had a revision, even the null one of
+	// a failure. Only a server that refuses what it holds, and takes choices,
+	// sends it, so a missing key and not a null marks an older server.
+	SaysRevision bool `json:"-"`
+}
+
+func (c *CommitItem) UnmarshalJSON(b []byte) error {
+	type plain CommitItem
+	var key struct{ Revision json.RawMessage }
+	if err := json.Unmarshal(b, (*plain)(c)); err != nil {
+		return err
+	}
+	json.Unmarshal(b, &key)
+	c.SaysRevision = key.Revision != nil
+	return nil
 }
 
 // RouteError is a refusal from the import route, with a sentence for a
@@ -115,6 +165,9 @@ func (r *Route) post(ctx context.Context, space, suffix string, batch []Upload, 
 		Type         string `json:"type"`
 		Title        string `json:"title"`
 		Slug         string `json:"slug"`
+		OnMatch      string `json:"on_match,omitempty"`
+		DocumentID   string `json:"document_id,omitempty"`
+		BaseRevision int    `json:"base_revision,omitempty"`
 	}
 	plan := struct {
 		Files []planEntry `json:"files"`
@@ -125,7 +178,7 @@ func (r *Route) post(ctx context.Context, space, suffix string, batch []Upload, 
 			return mcp.ErrUnavailable
 		}
 		w.Write(u.Data)
-		plan.Files = append(plan.Files, planEntry{u.Path, u.Type, u.Title, u.Slug})
+		plan.Files = append(plan.Files, planEntry{u.Path, u.Type, u.Title, u.Slug, u.OnMatch, u.DocumentID, u.BaseRevision})
 	}
 	for _, u := range batch {
 		mw.WriteField("paths", u.Path)

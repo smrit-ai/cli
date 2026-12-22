@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -285,5 +286,58 @@ func TestWorkbookTitleClashOnlyForASCIITitles(t *testing.T) {
 	p.Entries = []PlanEntry{wb("a.csv", "Café"), wb("b.csv", "Caf")}
 	if _, bad := Validate(context.Background(), p, res, spaces, true); len(bad) != 0 {
 		t.Fatalf("%+v", bad)
+	}
+}
+
+func TestPlanChoices(t *testing.T) {
+	const id = "DocHHHHHHHHHHHHHHHHHH"
+	res := scan.Result{Files: []scan.File{file("a.md", "document"), file("data.csv", "workbook"), file("logo.png", "object")}}
+	cases := []struct {
+		name string
+		e    PlanEntry
+		want string // empty: accepted
+	}{
+		{"none", PlanEntry{}, ""},
+		{"new", PlanEntry{OnMatch: "new"}, ""},
+		{"overwrite", PlanEntry{OnMatch: "overwrite", DocumentID: id, BaseRevision: 3}, ""},
+		{"unknown", PlanEntry{OnMatch: "replace"}, "new or overwrite"},
+		{"overwrite alone", PlanEntry{OnMatch: "overwrite"}, "both document_id and base_revision"},
+		{"overwrite without a revision", PlanEntry{OnMatch: "overwrite", DocumentID: id}, "both document_id and base_revision"},
+		{"overwrite without an id", PlanEntry{OnMatch: "overwrite", BaseRevision: 3}, "both document_id and base_revision"},
+		{"a revision under 1", PlanEntry{OnMatch: "overwrite", DocumentID: id, BaseRevision: -1}, "at least 1"},
+		{"a short id", PlanEntry{OnMatch: "overwrite", DocumentID: "DocHHH", BaseRevision: 3}, "21 characters"},
+		{"new with an id", PlanEntry{OnMatch: "new", DocumentID: id}, "only with overwrite"},
+		{"new with a revision", PlanEntry{OnMatch: "new", BaseRevision: 1}, "only with overwrite"},
+		{"an id alone", PlanEntry{DocumentID: id}, "only with overwrite"},
+		{"a revision alone", PlanEntry{BaseRevision: 1}, "only with overwrite"},
+		{"a workbook", PlanEntry{Path: "data.csv", Kind: "workbook", Title: "T", OnMatch: "new"}, "for a document only"},
+		{"an object", PlanEntry{Path: "logo.png", Kind: "object", Scope: "organization", OnMatch: "new"}, "for a document only"},
+	}
+	for _, c := range cases {
+		if c.e.Path == "" {
+			c.e.Path, c.e.Kind, c.e.Type = "a.md", "document", "decision"
+		}
+		c.e.Space = "engineering"
+		ok, bad := Validate(context.Background(), Plan{Root: "/r", Entries: []PlanEntry{c.e}}, res, spaces, true)
+		if c.want == "" {
+			if len(ok) != 1 || ok[0].OnMatch != c.e.OnMatch || ok[0].DocumentID != c.e.DocumentID || ok[0].BaseRevision != c.e.BaseRevision {
+				t.Errorf("%s: %+v %+v", c.name, ok, bad)
+			}
+		} else if len(bad) != 1 || !strings.Contains(bad[0].Reason, c.want) {
+			t.Errorf("%s: refused as %+v", c.name, bad)
+		}
+	}
+}
+
+func TestPlanChoiceLoadsAndIsLeftOutWhenEmpty(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "plan.json")
+	os.WriteFile(p, []byte(`{"version":1,"root":"d","entries":[{"path":"a.md","kind":"document","on_match":"overwrite","document_id":"DocHHHHHHHHHHHHHHHHHH","base_revision":3}]}`), 0o644)
+	got, err := Load(p)
+	if err != nil || got.Entries[0].OnMatch != "overwrite" || got.Entries[0].BaseRevision != 3 {
+		t.Fatalf("%+v %v", got, err)
+	}
+	b, _ := json.Marshal(PlanEntry{Path: "a.md", Kind: "document"})
+	if string(b) != `{"path":"a.md","kind":"document"}` {
+		t.Fatalf("%s", b)
 	}
 }

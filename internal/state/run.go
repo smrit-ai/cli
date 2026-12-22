@@ -38,9 +38,9 @@ const (
 	StatusFailed    = "failed"
 	StatusRefused   = "refused"
 	StatusSkipped   = "skipped"
-	// StatusExists is a workbook whose describing document Smrit already
-	// has under the same name, from an earlier run whose state is gone.
-	// Nothing was written for it.
+	// StatusExists is a document whose text Smrit already holds, or a
+	// workbook whose describing document it has under the same name, from an
+	// earlier run whose state is gone. Nothing was written for it.
 	StatusExists = "exists"
 )
 
@@ -67,6 +67,13 @@ type EntryState struct {
 	// ID is the document's or object's id in Smrit, once known; for a
 	// workbook, its describing document's.
 	ID string `json:"id,omitempty"`
+	// Revision is the document's revision this run last knew. Zero in a run
+	// begun by smrit 0.1.0 or written by a server that does not say.
+	Revision int `json:"revision,omitempty"`
+	// Unlinked are the plan files this document's sent bytes still named by
+	// path, because they had no id yet. With them the sent bytes can be made
+	// again, to ask Smrit whether it holds them.
+	Unlinked []string `json:"unlinked,omitempty"`
 	// Workbook is a workbook entry's workbook id, once made, and Rows how
 	// many of its CSV rows Smrit was last known to hold, so a resume
 	// carries on without writing a row twice.

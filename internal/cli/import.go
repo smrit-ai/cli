@@ -26,7 +26,10 @@ func (o importOutput) String() string {
 			line += "  " + printable(e.Space)
 		}
 		line += blankRows(e.BlankRowsSkipped)
-		if e.Action == importer.ActionRefused {
+		if e.ID != "" {
+			line += "  " + printable(e.ID)
+		}
+		if e.Action == importer.ActionRefused || e.Action == importer.ActionExists {
 			line += ": " + printable(e.Reason)
 		}
 		if e.TypeFrom != "" {
@@ -36,9 +39,10 @@ func (o importOutput) String() string {
 		for _, s := range e.Similar {
 			fmt.Fprintf(&b, "  similar: %s (%s)\n", printable(s.Title), printable(s.Slug))
 		}
+		b.WriteString(heldLines(e.Held))
 	}
-	fmt.Fprintf(&b, "%d would be created, %d updated, %d unchanged, %d refused. Nothing was written.",
-		o.WouldCreate, o.WouldUpdate, o.Unchanged, o.Refused)
+	fmt.Fprintf(&b, "%d would be created, %d updated, %d unchanged,%s %d refused. Nothing was written.",
+		o.WouldCreate, o.WouldUpdate, o.Unchanged, alreadyThere(o.Exists), o.Refused)
 	return b.String()
 }
 
@@ -60,7 +64,7 @@ func (o runOutput) String() string {
 		if e.Error != "" {
 			line += ": " + printable(e.Error)
 		}
-		b.WriteString(line + "\n")
+		b.WriteString(line + "\n" + heldLines(e.Held))
 	}
 	for _, l := range o.Links {
 		fmt.Fprintf(&b, "  link in %s to %s: %s\n", printable(l.Path), printable(l.Target), printable(l.Reason))
@@ -71,12 +75,43 @@ func (o runOutput) String() string {
 	if o.MapError != "" {
 		fmt.Fprintf(&b, "Import map: %s\n", printable(o.MapError))
 	}
-	exists := ""
-	if o.Exists > 0 {
-		exists = fmt.Sprintf(" %d already in Smrit,", o.Exists)
-	}
 	fmt.Fprintf(&b, "%d created, %d updated, %d unchanged,%s %d failed, %d refused, %d skipped.",
-		o.Created, o.Updated, o.Unchanged, exists, o.Failed, o.Refused, o.Skipped)
+		o.Created, o.Updated, o.Unchanged, alreadyThere(o.Exists), o.Failed, o.Refused, o.Skipped)
+	return b.String()
+}
+
+func alreadyThere(n int) string {
+	if n == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" %d already in Smrit,", n)
+}
+
+// heldLines says which document kept a file out, and the fields that would
+// let it in, as they go into the plan.
+func heldLines(h importer.Held) string {
+	m := h.Match
+	if m == nil {
+		return ""
+	}
+	yes := map[bool]string{true: "yes", false: "no"}
+	var b strings.Builder
+	fmt.Fprintf(&b, "  document: %s, now at revision %d\n", printable(m.Link), m.Revision)
+	fmt.Fprintf(&b, "  edited in Smrit since it was imported: %s\n", yes[m.EditedSinceImport])
+	if m.Archived {
+		b.WriteString("  archived: yes\n")
+	}
+	for _, c := range h.Choices {
+		if c.OnMatch == plan.OnMatchNew {
+			fmt.Fprintf(&b, "  to import it as a new document, add to its plan entry: \"on_match\": %q\n", c.OnMatch)
+			continue
+		}
+		fmt.Fprintf(&b, "  to overwrite that document, add to its plan entry: \"on_match\": %q, \"document_id\": %q, \"base_revision\": %d\n",
+			c.OnMatch, c.DocumentID, c.BaseRevision)
+	}
+	if m.By != "name" {
+		b.WriteString("  overwrite works only on a document in the space the file is imported into\n")
+	}
 	return b.String()
 }
 
@@ -129,7 +164,7 @@ func importCommand(s *Services) Command {
 					return importError(env, err)
 				}
 				env.Result(importOutput{rep})
-				return refusedExit(rep.Refused, 0, len(rep.Entries))
+				return refusedExit(rep.Refused, 0, len(rep.Entries)-rep.Exists)
 			}
 			dir, err := state.Ensure()
 			if err != nil {
@@ -154,9 +189,7 @@ func importCommand(s *Services) Command {
 				return code
 			}
 			env.Result(runOutput{rep})
-			// A workbook already in Smrit is listed with its sentence and
-			// counts as done.
-			return refusedExit(rep.Refused, rep.Failed+rep.Skipped, len(rep.Entries))
+			return refusedExit(rep.Refused, rep.Failed+rep.Skipped, len(rep.Entries)-rep.Exists)
 		},
 	}
 }
@@ -179,7 +212,9 @@ func importError(env *Env, err error) int {
 }
 
 // refusedExit is 4 when every entry was refused, 1 when some were refused or
-// not done, and 0 when every entry was.
+// not done, and 0 when every entry was. Entries leaves out those already in
+// Smrit: there was nothing to do for them, so a changed file refused among
+// them is a refusal of all there was to do.
 func refusedExit(refused, notDone, entries int) int {
 	switch {
 	case refused > 0 && refused == entries:

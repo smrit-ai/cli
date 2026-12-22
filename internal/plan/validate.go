@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/smrit-ai/cli/internal/scan"
 )
@@ -109,6 +110,11 @@ func Validate(ctx context.Context, p Plan, res scan.Result, spaces []Space, obje
 		}
 		e.Abs = filepath.Join(f.Root, filepath.FromSlash(f.Path))
 		e.Size, e.SHA256 = f.Size, f.SHA256
+
+		if reason := choiceProblem(pe); reason != "" {
+			refuse("%s", reason)
+			continue
+		}
 
 		switch pe.Kind {
 		case scan.KindDocument, scan.KindWorkbook:
@@ -283,6 +289,35 @@ func effectiveSlug(e PlanEntry) string {
 		return strings.ToLower(e.Slug)
 	}
 	return DefaultSlug(e.Path)
+}
+
+// documentIDLen is how many characters a document's id has.
+const documentIDLen = 21
+
+// choiceProblem is a sentence when an entry's choice is one Smrit would
+// refuse the whole batch for: overwrite names its document and the revision
+// read, and nothing else names either.
+func choiceProblem(e PlanEntry) string {
+	target := e.DocumentID != "" || e.BaseRevision != 0
+	switch {
+	case e.OnMatch == "" && !target:
+		return ""
+	case e.Kind != scan.KindDocument:
+		return "The fields on_match, document_id and base_revision are for a document only."
+	case e.OnMatch != "" && e.OnMatch != OnMatchNew && e.OnMatch != OnMatchOverwrite:
+		return "The field on_match must be new or overwrite."
+	case e.OnMatch != OnMatchOverwrite && target:
+		return "The fields document_id and base_revision go only with overwrite in on_match."
+	case e.OnMatch != OnMatchOverwrite:
+		return ""
+	case e.DocumentID == "" || e.BaseRevision == 0:
+		return "To overwrite a document the entry needs both document_id and base_revision."
+	case e.BaseRevision < 1:
+		return "The field base_revision must be at least 1."
+	case utf8.RuneCountInString(e.DocumentID) != documentIDLen:
+		return "The field document_id must be a document's id, 21 characters."
+	}
+	return ""
 }
 
 func has(flags []string, f string) bool {

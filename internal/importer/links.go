@@ -2,6 +2,7 @@ package importer
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -25,6 +26,11 @@ type linkIndex struct {
 	ids map[string]string
 	// pending are documents that will get an id later in this run.
 	pending map[string]bool
+	// same are files refused as copies, by path, each with the file of the
+	// same text imported in its place.
+	same map[string]string
+	// text is each file's text hash, as last previewed or sent.
+	text map[string]string
 	// exists are the files the rescan found.
 	exists map[string]bool
 	// links are each scanned file's links, by path.
@@ -34,6 +40,7 @@ type linkIndex struct {
 // newLinkIndex knows the plan's validated entries and the rescan's files.
 func newLinkIndex(pr prepared) *linkIndex {
 	ix := &linkIndex{kind: map[string]string{}, ids: map[string]string{}, pending: map[string]bool{},
+		same: map[string]string{}, text: map[string]string{},
 		exists: map[string]bool{}, links: map[string][]scan.Link{}}
 	for _, f := range pr.res.Files {
 		ix.exists[f.Path] = true
@@ -54,6 +61,42 @@ func (ix *linkIndex) linksIntoPlan(path string) bool {
 		}
 	}
 	return false
+}
+
+// target is the id a link to path becomes, and the file it really points at
+// when path was refused as a copy of that one.
+func (ix *linkIndex) target(path string) (id, via string) {
+	if id = ix.ids[path]; id == "" {
+		via = ix.same[path]
+		id = ix.ids[via]
+	}
+	return id, via
+}
+
+// unlinked are the plan files path links to that have no id now, or all of
+// them, once each.
+func (ix *linkIndex) unlinked(path string, all bool) []string {
+	var out []string
+	for _, l := range ix.links[path] {
+		if _, ok := ix.kind[l.Resolved]; !ok || l.External || l.Resolved == "" || slices.Contains(out, l.Resolved) {
+			continue
+		}
+		if id, _ := ix.target(l.Resolved); all || id == "" {
+			out = append(out, l.Resolved)
+		}
+	}
+	return out
+}
+
+// without is ix as it was when the files named had no id.
+func (ix *linkIndex) without(paths []string) *linkIndex {
+	before := *ix
+	before.ids, before.same = maps.Clone(ix.ids), maps.Clone(ix.same)
+	for _, p := range paths {
+		delete(before.ids, p)
+		delete(before.same, p)
+	}
+	return &before
 }
 
 // rewriteLinks replaces the target of every inline link and image in body
@@ -83,7 +126,7 @@ func rewriteLinks(body []byte, rel string, ix *linkIndex) (out []byte, findings 
 			continue
 		}
 		kind, inPlan := ix.kind[l.Resolved]
-		id := ix.ids[l.Resolved]
+		id, via := ix.target(l.Resolved)
 		switch {
 		case !inPlan && ix.exists[l.Resolved]:
 			find(l, "This link points at a file the plan does not import, so it is left as written.")
@@ -91,7 +134,7 @@ func rewriteLinks(body []byte, rel string, ix *linkIndex) (out []byte, findings 
 		case !inPlan:
 			find(l, "This link points at nothing in the folder, so it is left as written.")
 			continue
-		case id == "" && ix.pending[l.Resolved]:
+		case id == "" && (ix.pending[l.Resolved] || ix.pending[via]):
 			waiting = true
 			continue
 		case id == "":
@@ -101,6 +144,9 @@ func rewriteLinks(body []byte, rel string, ix *linkIndex) (out []byte, findings 
 		ref, whole := "smrit:d:"+id, "document"
 		if kind == scan.KindObject {
 			ref, whole = "smrit:object/"+id, "file"
+		}
+		if via != "" {
+			find(l, "This link's file was not imported because %s has the same text, so the link points at that one in Smrit.", capRunes(via))
 		}
 		if dropped := droppedParts(l); len(dropped) == 1 {
 			find(l, "The link now points at the whole %s in Smrit, so %s was dropped.", whole, dropped[0])

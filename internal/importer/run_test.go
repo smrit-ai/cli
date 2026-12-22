@@ -27,8 +27,11 @@ import (
 )
 
 // storeFake is a Smrit that keeps documents by slug, as the import route
-// does: the same bytes for a slug answer unchanged and write nothing.
+// does. Its import route speaks either contract: the older, where a file
+// named as a document it imported writes over it and the same bytes answer
+// unchanged, or, with choices set, the one that refuses what it holds.
 type storeFake struct {
+	choices  bool
 	mu       sync.Mutex
 	docs     map[string]*fakeDoc // by slug
 	nextID   int
@@ -52,6 +55,12 @@ type storeFake struct {
 type fakeDoc struct {
 	ID, Slug, Title, Body string
 	Revisions             int
+	// Base is the slug it was imported under, Space where, and Old its
+	// earlier bodies. The older contract reads none of them.
+	Base, Space string
+	Old         []string
+	Imported    bool
+	Edited      bool
 }
 
 type fakeCall struct {
@@ -82,12 +91,14 @@ func newStore(t *testing.T) *storeFake {
 func (f *storeFake) seed(slug, body string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.add(slug, slug, body).ID
+	d := f.add(slug, slug, body)
+	d.Imported = true
+	return d.ID
 }
 
 func (f *storeFake) add(slug, title, body string) *fakeDoc {
 	f.nextID++
-	d := &fakeDoc{ID: fmt.Sprintf("Doc%018d", f.nextID), Slug: slug, Title: title, Body: body, Revisions: 1}
+	d := &fakeDoc{ID: fmt.Sprintf("Doc%018d", f.nextID), Slug: slug, Title: title, Body: body, Revisions: 1, Base: slug, Space: "engineering"}
 	f.docs[slug] = d
 	return d
 }
@@ -214,11 +225,24 @@ func (f *storeFake) route(w http.ResponseWriter, r *http.Request) {
 		case "paths":
 			rec.Paths = append(rec.Paths, string(b))
 		case "plan":
-			json.Unmarshal(b, &rec.Plan)
+			json.Unmarshal(numbersAsText(b), &rec.Plan)
 		}
 	}
 	for i, p := range rec.Paths {
 		rec.Files[p] = datas[i]
+	}
+	if f.choices {
+		f.answer(w, rec, commit)
+		return
+	}
+	for _, pe := range rec.Plan.Files {
+		for k := range pe {
+			if !strings.Contains(" relative_path type title slug ", " "+k+" ") {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				io.WriteString(w, `{"error":"validation","detail":"the plan does not parse: 1 invalid entries"}`)
+				return
+			}
+		}
 	}
 	var items []map[string]any
 	for _, pe := range rec.Plan.Files {
@@ -260,6 +284,11 @@ func (f *storeFake) route(w http.ResponseWriter, r *http.Request) {
 		it["document_id"] = d.ID
 		items = append(items, it)
 	}
+	f.reply(w, rec, commit, items)
+}
+
+// reply records the request and answers it, or loses the answer.
+func (f *storeFake) reply(w http.ResponseWriter, rec received, commit bool, items []map[string]any) {
 	if commit {
 		f.commits = append(f.commits, rec)
 		for _, p := range rec.Paths {
