@@ -542,3 +542,12 @@ func TestImportNamesTheFileACopyRepeats(t *testing.T) {
 		t.Fatalf("exit %d: %s", code, out)
 	}
 }
+
+func TestImportSaysHowManyDocumentsWereNotLookedUp(t *testing.T) {
+	var errs strings.Builder
+	code := unfinishedExit(&Env{Stderr: &errs}, "plan.json", importer.Unfinished{NotLookedUp: 10}, ExitOK)
+	want := "The space of 10 documents was not looked up, since one report looks up at most 50, so no overwrite is offered for them.\n"
+	if code != ExitOK || errs.String() != want {
+		t.Fatalf("exit %d: %q", code, errs.String())
+	}
+}

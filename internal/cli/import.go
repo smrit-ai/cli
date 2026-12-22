@@ -132,8 +132,15 @@ func heldLines(h importer.Held, space string, exists bool) string {
 
 // unfinishedExit is code, or 1 when it was 0 and documents in Smrit have
 // links into the plan left as they were written. It says how to complete
-// them.
+// them, and how many documents the report could not place.
 func unfinishedExit(env *Env, planPath string, un importer.Unfinished, code int) int {
+	if n := un.NotLookedUp; n > 0 {
+		of := "1 document"
+		if n > 1 {
+			of = fmt.Sprintf("%d documents", n)
+		}
+		fmt.Fprintf(env.Stderr, "The space of %s was not looked up, since one report looks up at most 50, so no overwrite is offered for them.\n", of)
+	}
 	if un.LinksLeft == 0 {
 		return code
 	}

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/smrit-ai/cli/internal/plan"
 	"github.com/smrit-ai/cli/internal/scan"
 )
 
@@ -42,6 +43,8 @@ type linkIndex struct {
 	exists map[string]bool
 	// links are each scanned file's links, by path.
 	links map[string][]scan.Link
+	// entry is each validated plan entry, by path.
+	entry map[string]plan.Entry
 }
 
 // newLinkIndex knows the plan's validated entries and the rescan's files.
@@ -49,13 +52,13 @@ func newLinkIndex(pr prepared) *linkIndex {
 	ix := &linkIndex{kind: map[string]string{}, ids: map[string]string{}, pending: map[string]bool{},
 		same: map[string]string{}, text: map[string]string{},
 		space: map[string]string{}, says: map[string]string{}, done: map[string]bool{},
-		exists: map[string]bool{}, links: map[string][]scan.Link{}}
+		exists: map[string]bool{}, links: map[string][]scan.Link{}, entry: map[string]plan.Entry{}}
 	for _, f := range pr.res.Files {
 		ix.exists[f.Path] = true
 		ix.links[f.Path] = f.Links
 	}
 	for _, e := range pr.entries {
-		ix.kind[e.Path] = e.Kind
+		ix.kind[e.Path], ix.entry[e.Path] = e.Kind, e
 	}
 	return ix
 }

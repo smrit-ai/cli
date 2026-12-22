@@ -418,3 +418,150 @@ func TestACopyOfARefusedFileIsNotHeld(t *testing.T) {
 		t.Fatalf("%+v", rep)
 	}
 }
+
+// A finished run is resumed after the first file's document was edited or
+// deleted in Smrit: no document holds the copy's text now.
+func TestACopyIsNotHeldByARunStateAlone(t *testing.T) {
+	for name, change := range map[string]func(f *storeFake){
+		"edited":  func(f *storeFake) { f.edit(f.doc("first").ID, "# Same\n\nMoved on.\n") },
+		"deleted": func(f *storeFake) { f.mu.Lock(); defer f.mu.Unlock(); delete(f.docs, "first") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			onBoth(t, func(t *testing.T, f *storeFake) {
+				root := t.TempDir()
+				write(t, root, "first.md", oneText)
+				write(t, root, "copy.md", oneText)
+				p := docsPlan(root, "first.md", "copy.md")
+				dir := t.TempDir()
+				first := mustRun(t, p, f.opts(dir))
+				change(f)
+				c := entryOf(t, mustRun(t, p, resumeOf(f, dir, first.Run)), "copy.md")
+				// A server that refuses what it holds keeps the text of an
+				// earlier revision out; every other answer is an import.
+				want := state.StatusCreated
+				if f.choices && name == "edited" {
+					want = state.StatusRefused
+				}
+				if c.Status != want || c.CopyOf != "" {
+					t.Fatalf("%+v", c)
+				}
+			})
+		})
+	}
+}
+
+// Two files differ only in the part of a link that a link into Smrit drops.
+// When the linked file fails, both keep their own text, and only the first
+// is in Smrit.
+func TestACopyWithAnotherAnchorIsSentWhenTheTargetFails(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "a.md", "# A\n\nSee [B](b.md#one).\n")
+	write(t, root, "b.md", "# B\n\nBravo.\n")
+	write(t, root, "c.md", "# A\n\nSee [B](b.md#two).\n")
+	write(t, root, "d.md", "# A\n\nSee [B](b.md#two).\n")
+	f := newChoiceStore(t)
+	f.failOnce["b.md"] = "b.md could not be imported"
+	rep := mustRun(t, docsPlan(root, "a.md", "b.md", "c.md", "d.md"), f.opts(t.TempDir()))
+	c, d := entryOf(t, rep, "c.md"), entryOf(t, rep, "d.md")
+	if c.Status != state.StatusCreated || c.CopyOf != "" || !strings.Contains(f.byID(c.ID).Body, "(b.md#two)") {
+		t.Fatalf("%+v", c)
+	}
+	if d.Status != state.StatusExists || d.CopyOf != "c.md" || d.ID != c.ID {
+		t.Fatalf("%+v", d)
+	}
+}
+
+// The same when the preview already refuses the linked file, so the dry run
+// knows.
+func TestACopyWithAnotherAnchorIsNotACopyInTheDryRun(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "a.md", "# A\n\nSee [B](b.md#one).\n")
+	write(t, root, "b.md", "# B\n\nBravo.\n")
+	write(t, root, "c.md", "# A\n\nSee [B](b.md#two).\n")
+	write(t, root, "d.md", "# A\n\nSee [B](b.md#two).\n")
+	f := newChoiceStore(t)
+	p := docsPlan(root, "a.md", "b.md", "c.md", "d.md")
+	p.Entries[1].OnMatch, p.Entries[1].DocumentID, p.Entries[1].BaseRevision = plan.OnMatchOverwrite, "Doc999999999999999999", 1
+	dry, rep := dryRun(t, f, p), mustRun(t, p, f.opts(t.TempDir()))
+	if dry.WouldCreate != 2 || dry.Exists != 1 || rep.Created != 2 || rep.Exists != 1 {
+		t.Fatalf("%+v\n%+v", dry, rep)
+	}
+	if dryOf(t, dry, "d.md").CopyOf != "c.md" || entryOf(t, rep, "d.md").CopyOf != "c.md" {
+		t.Fatalf("%+v\n%+v", dry, rep)
+	}
+}
+
+// Smrit keeps a byte order mark as part of the text and reads no frontmatter
+// behind it, so two such files with other fields are two texts.
+func TestFilesWithAByteOrderMarkAreComparedWhole(t *testing.T) {
+	root := t.TempDir()
+	const bom = "\xef\xbb\xbf"
+	write(t, root, "a.md", bom+"---\ntype: note\n---\n"+oneText)
+	write(t, root, "b.md", bom+"---\ntype: reference\n---\n"+oneText)
+	f := newChoiceStore(t)
+	p := docsPlan(root, "a.md", "b.md")
+	if dry, rep := dryRun(t, f, p), mustRun(t, p, f.opts(t.TempDir())); rep.Created != 2 || dry.WouldCreate != 2 {
+		t.Fatalf("%+v", rep)
+	}
+}
+
+// A copy listed before a first file that Smrit holds under its name is told
+// where that document is, and the first file keeps what it can say about it.
+func TestACopyDoesNotMoveTheMatchOfTheFirst(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "a.md", textA)
+	write(t, root, "b.md", textB)
+	f := newChoiceStore(t)
+	interrupted(t, f, docsPlan(root, "a.md", "b.md"), t.TempDir())
+	write(t, root, "sub/copy.md", strings.Replace(textA, "(b.md)", "(../b.md)", 1))
+	p := docsPlan(root, "sub/copy.md", "a.md", "b.md")
+	p.Entries[0].Space = "handbook"
+	dry, rep := dryRun(t, f, p), mustRun(t, p, f.opts(t.TempDir()))
+	for _, h := range []Held{dryOf(t, dry, "sub/copy.md").Held, entryOf(t, rep, "sub/copy.md").Held} {
+		if h.Match == nil || h.Match.Space != "engineering" || len(h.Choices) != 0 {
+			t.Errorf("copy: %+v", h.Match)
+		}
+	}
+	for _, h := range []Held{dryOf(t, dry, "a.md").Held, entryOf(t, rep, "a.md").Held} {
+		if h.Match == nil || h.Match.Space != "engineering" || len(h.Choices) != 1 || h.Choices[0].OnMatch != plan.OnMatchOverwrite {
+			t.Errorf("first: %+v", h)
+		}
+	}
+}
+
+// Each document matched by its text costs a paced request to place, so only
+// so many are asked about.
+func TestOnlySoManyDocumentsAreLookedUp(t *testing.T) {
+	root := t.TempDir()
+	f := newChoiceStore(t)
+	var paths []string
+	for i := range 60 {
+		path, body := fmt.Sprintf("n%02d.md", i), fmt.Sprintf("# N\n\nNumber %d.\n", i)
+		write(t, root, path, body)
+		paths = append(paths, path)
+		f.edit(f.seed(fmt.Sprintf("x%02d", i), body), "# N\n\nMoved on.\n")
+	}
+	p := docsPlan(root, paths...)
+	for name, got := range map[string]func() (Unfinished, Held, Held){
+		"dry run": func() (Unfinished, Held, Held) {
+			rep := dryRun(t, f, p)
+			return rep.Unfinished, dryOf(t, rep, "n49.md").Held, dryOf(t, rep, "n50.md").Held
+		},
+		"run": func() (Unfinished, Held, Held) {
+			rep := mustRun(t, p, f.opts(t.TempDir()))
+			return rep.Unfinished, entryOf(t, rep, "n49.md").Held, entryOf(t, rep, "n50.md").Held
+		},
+	} {
+		before := len(f.toolCalls("get_document_metadata"))
+		un, last, over := got()
+		if n := len(f.toolCalls("get_document_metadata")) - before; n != 50 || un.NotLookedUp != 10 {
+			t.Errorf("%s: %d looked up, %d not", name, n, un.NotLookedUp)
+		}
+		if last.Match == nil || last.Match.Space != "engineering" || len(last.Choices) != 2 {
+			t.Errorf("%s: %+v", name, last)
+		}
+		if over.Match == nil || over.Match.Space != "" || len(over.Choices) != 1 || over.Choices[0].OnMatch != plan.OnMatchNew {
+			t.Errorf("%s: %+v", name, over)
+		}
+	}
+}

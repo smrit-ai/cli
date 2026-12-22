@@ -116,15 +116,21 @@ type placed struct {
 	held        *Held
 }
 
+// maxLookUps is how many documents one report asks the space of. Each is a
+// paced request with nothing printed meanwhile.
+const maxLookUps = 50
+
 // whereabouts completes what a report says of files Smrit already has: the
 // space each document is in, and then only the choices Smrit would take. It
 // says how many documents have links left as they were written and how to
 // complete them: by resuming the run resume finds, or by overwriting them.
-// Smrit is asked about each document matched by text once; with tools nil
-// it is asked nothing.
+// Smrit is asked about each document matched by text once, about at most
+// maxLookUps of them, and the rest are counted; with tools nil it is asked
+// nothing.
 func whereabouts(ctx context.Context, tools Tools, spaces []plan.Space, files []placed, resume func(left map[string]string) string) Unfinished {
 	var un Unfinished
-	left, known := map[string]string{}, map[string]string{}
+	left, known, over := map[string]string{}, map[string]string{}, map[string]bool{}
+	asks := 0
 	for _, f := range files {
 		m := f.held.Match
 		if m == nil {
@@ -143,7 +149,10 @@ func whereabouts(ctx context.Context, tools Tools, spaces []plan.Space, files []
 			continue
 		}
 		where, asked := known[m.DocumentID]
-		if !asked && tools != nil {
+		if !asked && tools != nil && asks == maxLookUps {
+			over[m.DocumentID] = true
+		} else if !asked && tools != nil {
+			asks++
 			var err error
 			where, err = spaceOf(ctx, tools, spaces, m.DocumentID)
 			if err != nil && !errors.As(err, new(*mcp.ToolError)) {
@@ -153,6 +162,7 @@ func whereabouts(ctx context.Context, tools Tools, spaces []plan.Space, files []
 		}
 		m.Space = where
 	}
+	un.NotLookedUp = len(over)
 	if un.LinksLeft > 0 {
 		un.Resume = resume(left)
 	}

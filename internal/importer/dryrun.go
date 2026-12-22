@@ -69,6 +69,9 @@ type Report struct {
 type Unfinished struct {
 	LinksLeft int    `json:"links_left"`
 	Resume    string `json:"resume,omitempty"`
+	// NotLookedUp is how many documents were not asked which space they are
+	// in.
+	NotLookedUp int `json:"not_looked_up,omitempty"`
 }
 
 // Tools is the MCP side the dry run needs.
@@ -467,6 +470,12 @@ func DryRun(ctx context.Context, in Input) (Report, error) {
 	}
 	ix := newLinkIndex(pr)
 	ix.readTexts(pr.entries)
+	for _, e := range pr.entries {
+		// An object the run would store has an id before any document is sent.
+		if e.Kind == scan.KindObject && out[e.Index].Action == ActionCreate {
+			ix.pending[e.Path] = true
+		}
+	}
 	past := pastRuns(in.StateDir, pr.org.ID, in.Plan.Root, "")
 	past.link(pr.entries, ix)
 	res, err := previewAll(ctx, in.Route, docs, ix)
@@ -506,7 +515,7 @@ func DryRun(ctx context.Context, in Input) (Report, error) {
 	}
 	for i := range out {
 		if first := at[out[i].CopyOf]; first != nil && out[i].CopyOf != "" {
-			out[i].ID, out[i].Match = first.ID, first.Match
+			out[i].ID, out[i].Match = first.ID, first.Match.ofCopy(first.Space)
 		}
 		files = append(files, placed{path: out[i].Path, space: out[i].Space, held: &out[i].Held})
 	}

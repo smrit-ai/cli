@@ -52,6 +52,29 @@ func (ix *linkIndex) readTexts(es []plan.Entry) {
 	}
 }
 
+// sentText is the hash of the text the import sends for the file at path,
+// with every link to a file that has an id, or will get one, written the same
+// way. Any other link stays as the file has it, with the #part that a link
+// into Smrit would drop. pending are the documents still to be created. It is
+// empty for a file that cannot be read.
+func (ix *linkIndex) sentText(path string, pending map[string]bool) string {
+	led := *ix
+	led.ids, led.pending, led.same = map[string]string{}, nil, nil
+	for _, l := range ix.links[path] {
+		to := l.Resolved
+		// A workbook is made after the documents.
+		if id, via := ix.target(to); id != "" || pending[to] || pending[via] || ix.kind[to] == scan.KindWorkbook {
+			led.ids[to] = to
+		}
+	}
+	data, err := readExact(ix.entry[path])
+	if err != nil {
+		return ""
+	}
+	body, _, _ := rewriteLinks(data, path, &led)
+	return textHash(body)
+}
+
 // heading is a line Smrit takes for a heading.
 var heading = regexp.MustCompile(`^ {0,3}#{1,6}([ \t]|$)`)
 
@@ -72,6 +95,20 @@ func isStub(text []byte) bool {
 // or else the first that will be written. A file that makes its own choice,
 // or that Smrit holds under its own name, is never a copy.
 func (ix *linkIndex) settle(all []previewed) {
+	// Two files are one only if they also read the same as they will be sent.
+	// Taken before the copies are forgotten, which a link may lead to.
+	shared := map[string]int{}
+	for _, path := range ix.docs {
+		shared[ix.says[path]]++
+	}
+	text := map[string]string{}
+	for _, path := range ix.docs {
+		if says := ix.says[path]; says != "" && shared[says] > 1 {
+			text[path] = says + ix.sentText(path, ix.pending)
+		} else {
+			text[path] = says
+		}
+	}
 	clear(ix.same)
 	at := map[string]previewed{}
 	for _, x := range all {
@@ -86,7 +123,7 @@ func (ix *linkIndex) settle(all []previewed) {
 			if held {
 				ok = ix.done[path] || (asked && x.Refused == "" && (action == ActionExists || action == ActionUnchanged))
 			}
-			if says := ix.says[path]; ok && says != "" && stands[says] == "" {
+			if says := text[path]; ok && says != "" && stands[says] == "" {
 				stands[says] = path
 			}
 		}
@@ -100,12 +137,12 @@ func (ix *linkIndex) settle(all []previewed) {
 		first := ""
 		switch {
 		case action == ActionCreate, action == ActionRefused && m != nil && m.By == "text":
-			first = stands[ix.says[path]]
+			first = stands[text[path]]
 		case action == ActionRefused && m == nil:
 			if named := ix.repeats(x.Entry, reason); named == "" {
 				continue
-			} else if ix.says[named] == ix.says[path] {
-				first = stands[ix.says[path]]
+			} else if text[named] == text[path] {
+				first = stands[text[path]]
 			} else if len(x.Unlinked) == 0 {
 				// Every link was complete when Smrit compared them.
 				first = named
@@ -155,7 +192,8 @@ func (r *runner) here(path string) bool {
 }
 
 // send commits the files to write, then answers for their copies. When the
-// file a copy repeats did not reach Smrit, the copy is sent in its place.
+// file a copy repeats did not reach Smrit, or reads otherwise than the copy,
+// the copy is sent in its place.
 func (r *runner) send(lead, copies []plan.Entry) error {
 	for {
 		for _, batch := range Batches(lead) {
@@ -167,20 +205,22 @@ func (r *runner) send(lead, copies []plan.Entry) error {
 		var waiting []plan.Entry
 		instead := map[string]string{}
 		for _, e := range copies {
-			first := r.ix.same[e.Path]
+			// What was to stand for this file may not have got its links, and
+			// then the two no longer read the same.
+			first, sent := r.ix.same[e.Path], r.ix.sentText(e.Path, nil)
 			switch {
-			case r.here(first):
+			case r.here(first) && sent == r.ix.sentText(first, nil):
 				s := r.st.Entries[first]
 				r.record(e, state.EntryState{Kind: e.Kind, SourceSHA256: e.SHA256, Status: state.StatusExists, ID: s.ID,
 					Revision: s.Revision, Error: r.ix.copyReason(e.Path, first), Phase: r.st.Phase})
 				r.out[e.Index].CopyOf = first
-			case instead[first] == "":
-				instead[first] = e.Path
+			case instead[sent] == "":
+				instead[sent] = e.Path
 				delete(r.ix.same, e.Path)
 				r.ix.pending[e.Path] = true
 				lead = append(lead, e)
 			default:
-				r.ix.same[e.Path] = instead[first]
+				r.ix.same[e.Path] = instead[sent]
 				waiting = append(waiting, e)
 			}
 		}

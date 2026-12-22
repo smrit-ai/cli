@@ -8,12 +8,12 @@ import (
 
 func TestTextHashIgnoresFrontmatterAndBlankEnds(t *testing.T) {
 	want := textHash([]byte("# A\n\nText."))
-	for _, same := range []string{"# A\n\nText.\n\n", "\n# A\n\nText.", "---\ntype: note\n---\n\n# A\n\nText.\n", "\xef\xbb\xbf---\r\ntype: x\r\n---\r\n# A\n\nText."} {
+	for _, same := range []string{"# A\n\nText.\n\n", "\n# A\n\nText.", "---\ntype: note\n---\n\n# A\n\nText.\n", "---\r\ntype: x\r\n---\r\n# A\n\nText."} {
 		if textHash([]byte(same)) != want {
 			t.Errorf("%q differs", same)
 		}
 	}
-	for _, other := range []string{"# A\n\nText", "---\n# A\n\nText.", "# A\nText.", "\u00a0# A\n\nText."} {
+	for _, other := range []string{"# A\n\nText", "---\n# A\n\nText.", "# A\nText.", "\u00a0# A\n\nText.", "\xef\xbb\xbf# A\n\nText.", "\xef\xbb\xbf---\ntype: x\n---\n# A\n\nText."} {
 		if textHash([]byte(other)) == want {
 			t.Errorf("%q is the same", other)
 		}

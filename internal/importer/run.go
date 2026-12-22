@@ -208,16 +208,20 @@ func (r *runner) all() error {
 // batch with its links rewritten.
 func (r *runner) documents() error {
 	r.past.link(r.pr.entries, r.ix)
-	var todo []plan.Entry
+	var todo, kept []plan.Entry
 	for _, e := range r.docs {
 		if r.alreadyDone(e) {
 			r.ix.done[e.Path] = true
+			kept = append(kept, e)
 			continue
 		}
 		todo = append(todo, e)
 	}
 	todo, err := r.recover(todo)
 	if err != nil {
+		return err
+	}
+	if err := r.confirm(kept, todo); err != nil {
 		return err
 	}
 	res, err := previewAll(r.ctx, r.o.Route, todo, r.ix)
@@ -268,6 +272,47 @@ func (r *runner) alreadyDone(e plan.Entry) bool {
 	o := &r.out[e.Index]
 	o.Status, o.ID = s.Status, s.ID
 	return true
+}
+
+// confirm asks Smrit about the files an earlier try of this run imported
+// that a file still to import repeats. The run state says only what was
+// written, and the document may have been edited or deleted since. A file
+// whose document no longer says what was sent stands for no copy.
+func (r *runner) confirm(kept, todo []plan.Entry) error {
+	repeated := map[string]bool{}
+	for _, e := range todo {
+		if says := r.ix.says[e.Path]; says != "" && e.OnMatch == "" {
+			repeated[says] = true
+		}
+	}
+	bytesOf := map[string][]byte{}
+	var ask []plan.Entry
+	for _, e := range kept {
+		if !repeated[r.ix.says[e.Path]] {
+			continue
+		}
+		delete(r.ix.done, e.Path)
+		data, err := readExact(e)
+		if err != nil {
+			continue
+		}
+		bytesOf[e.Path], _, _ = rewriteLinks(data, e.Path, r.ix.without(r.st.Entries[e.Path].Unlinked))
+		ask = append(ask, e)
+	}
+	for _, batch := range Batches(ask) {
+		items, err := r.lookUp(batch, bytesOf)
+		if err != nil {
+			return err
+		}
+		for _, e := range batch {
+			it, id := items[e.Path], r.st.Entries[e.Path].ID
+			// An older server names no match, and says unchanged.
+			if it.Match.identical() && it.Match.DocumentID == id || it.Match == nil && it.Action == "unchanged" && it.DocumentID == id {
+				r.ix.done[e.Path] = true
+			}
+		}
+	}
+	return nil
 }
 
 // linkPass rewrites again every done document that links into the plan,
@@ -636,7 +681,7 @@ func (r *runner) report(rep RunReport, whole bool) RunReport {
 	for i := range r.out {
 		o := &r.out[i]
 		if first := at[o.CopyOf]; first != nil && o.CopyOf != "" {
-			if o.Match = first.Match; o.Match == nil {
+			if o.Match = first.Match.ofCopy(first.Space); o.Match == nil {
 				revision := r.st.Entries[first.Path].Revision
 				o.Match = heldBy(&Match{DocumentID: first.ID, Title: first.Title, Revision: revision, By: "text", MatchedRevision: &revision})
 				o.Match.Space = first.Space

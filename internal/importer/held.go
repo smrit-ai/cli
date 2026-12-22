@@ -56,6 +56,20 @@ func heldBy(m *Match) *HeldBy {
 	return &by
 }
 
+// ofCopy is the first file's match as its copy says it: the copy's own, so
+// that placing one never changes the other. Only a document in the space of
+// the first file is matched by name, so that is where it is.
+func (by *HeldBy) ofCopy(firstSpace string) *HeldBy {
+	if by == nil {
+		return nil
+	}
+	m := *by
+	if m.Space == "" && m.By == "name" {
+		m.Space = firstSpace
+	}
+	return &m
+}
+
 // held is a refusal's match and the two choices.
 func held(m *Match) Held {
 	if m == nil {
@@ -96,9 +110,9 @@ func hashOf(b []byte) string {
 const blank = " \t\r\n"
 
 // textOf is a document's text as Smrit compares it: without its frontmatter
-// and without the blank space around it.
+// and without the blank space around it. A byte order mark is text to Smrit,
+// and it reads no frontmatter behind one.
 func textOf(b []byte) []byte {
-	b = bytes.TrimPrefix(b, []byte("\xef\xbb\xbf"))
 	if first, rest, ok := bytes.Cut(b, []byte("\n")); ok && string(bytes.TrimRight(first, blank)) == "---" {
 		for at := rest; len(at) > 0; {
 			line, after, _ := bytes.Cut(at, []byte("\n"))

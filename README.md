@@ -57,7 +57,7 @@ Without a choice, a file is imported only if Smrit does not hold it. To decide o
 
 The refusal prints both, filled in, but `overwrite` only for a document in the space the file is planned for. A choice is for one file; there is none for a whole run. While an import runs, a document it wrote and a person then edited keeps the edit: the file is reported as failed. A server that does not take these fields yet refuses the files that carry them, and imports the rest as before.
 
-The same text is looked for in the whole organization, so an `exists` file may be in another space, or in an archived document, and nothing is then added to the space you planned. The report says which: `match` in the JSON has the document, its `space`, and whether it matched by `name` or by `text`.
+The same text is looked for in the whole organization, so an `exists` file may be in another space, or in an archived document, and nothing is then added to the space you planned. The report says which: `match` in the JSON has the document, its `space`, and whether it matched by `name` or by `text`. One report looks up the space of at most 50 documents matched by `text`. For any others `space` is empty, no `overwrite` is offered, and the command says how many there were (`not_looked_up` in the JSON).
 
 ### When links are left as they were written
 
