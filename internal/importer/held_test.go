@@ -20,16 +20,28 @@ func TestTextHashIgnoresFrontmatterAndBlankEnds(t *testing.T) {
 	}
 }
 
-// A file refused for another reason is not taken for a copy of a file with
+// A file refused for another reason is not taken for a repeat of a file with
 // the same text.
-func TestCopyOfNeedsTheRefusalToNameTheFile(t *testing.T) {
+func TestRepeatsNeedsTheRefusalToNameTheFile(t *testing.T) {
 	ix := newLinkIndex(prepared{})
-	es := []plan.Entry{{PlanEntry: plan.PlanEntry{Path: "a.md"}}, {PlanEntry: plan.PlanEntry{Path: "b.md"}}}
+	ix.docs = []string{"a.md", "b.md"}
+	b := plan.Entry{PlanEntry: plan.PlanEntry{Path: "b.md"}}
 	ix.text["a.md"], ix.text["b.md"] = "h", "h"
-	if got := ix.copyOf(es[1], "This file has the same text as a.md, which comes first in this import.", es); got != "a.md" {
+	if got := ix.repeats(b, "This file has the same text as a.md, which comes first in this import."); got != "a.md" {
 		t.Errorf("%q", got)
 	}
-	if got := ix.copyOf(es[1], "b.md has an invalid type and could not be imported", es); got != "" {
+	if got := ix.repeats(b, "b.md has an invalid type and could not be imported"); got != "" {
 		t.Errorf("%q", got)
+	}
+}
+
+func TestIsStub(t *testing.T) {
+	for text, want := range map[string]bool{
+		"": true, "# TODO": true, "# A\n\n \t\n## B": true, "#\r\n   ###### C": true,
+		"text": false, "# A\n\ntext": false, "#tag": false, "    # code": false, "####### seven": false,
+	} {
+		if isStub([]byte(text)) != want {
+			t.Errorf("%q", text)
+		}
 	}
 }

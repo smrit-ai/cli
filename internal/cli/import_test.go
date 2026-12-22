@@ -30,6 +30,8 @@ type importFake struct {
 	tools     []string
 	// previewBody answers every preview when it is set.
 	previewBody string
+	// space is where every document asked about is; empty, Smrit does not say.
+	space string
 }
 
 func newImportFake(t *testing.T) (*importFake, *httptest.Server) {
@@ -78,6 +80,10 @@ func newImportFake(t *testing.T) (*importFake, *httptest.Server) {
 		f.tools = append(f.tools, m.Params.Name)
 		duplicate := f.duplicate
 		f.mu.Unlock()
+		if m.Params.Name == "get_document_metadata" {
+			io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"space_id\":\"`+f.space+`\"}"}]}}`)
+			return
+		}
 		if m.Params.Name == "create_document" && duplicate {
 			io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"this space already has a document named 'tasks': DocTTTTTTTTTTTTTTTTTT."}]}}`)
 			return
@@ -410,7 +416,7 @@ func TestImportEveryFileAlreadyInSmritExits0(t *testing.T) {
 // left to import the whole run is a refusal.
 func TestImportChangedFileExits4AndPrintsTheChoices(t *testing.T) {
 	f, srv := newImportFake(t)
-	f.previewBody = `{"items":[` + heldSame + "," + heldDiffers + `]}`
+	f.previewBody, f.space = `{"items":[`+heldSame+","+heldDiffers+`]}`, "engineering"
 	svc := setup(t, srv, prof("acme", orgID))
 	plan := writePlan(t, twoDocs, map[string]string{"a.md": "# A\n", "b.md": "# B\n"})
 	for _, extra := range [][]string{nil, {"--dry-run"}} {
@@ -425,7 +431,6 @@ func TestImportChangedFileExits4AndPrintsTheChoices(t *testing.T) {
 			"  archived: yes\n",
 			`  to import it as a new document, add to its plan entry: "on_match": "new"` + "\n",
 			`  to overwrite that document, add to its plan entry: "on_match": "overwrite", "document_id": "DocJJJJJJJJJJJJJJJJJJ", "base_revision": 4` + "\n",
-			"  overwrite works only on a document in the space the file is imported into\n",
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("%v output lacks %q:\n%s", extra, want, out)
@@ -445,9 +450,95 @@ func TestImportChangedFileExits4AndPrintsTheChoices(t *testing.T) {
 			t.Fatalf("%v %d %s", err, code, out)
 		}
 		b := rep.Entries[1]
-		if rep.Entries[0].Match != nil || b.Match == nil || b.Match.Link != "smrit.ai/d/DocJJJJJJJJJJJJJJJJJJ" || !b.Match.Edited ||
+		if a := rep.Entries[0]; a.Match == nil || len(a.Choices) != 0 || b.Match == nil || b.Match.Link != "smrit.ai/d/DocJJJJJJJJJJJJJJJJJJ" || !b.Match.Edited ||
 			len(b.Choices) != 2 || len(b.Choices[0]) != 1 || b.Choices[1]["base_revision"] != float64(4) {
 			t.Fatalf("%s", out)
 		}
+	}
+}
+
+// The document that holds the text is in another space, or in one Smrit does
+// not name: the output says so, and does not offer to overwrite it.
+func TestImportSaysWhereTheTextIs(t *testing.T) {
+	const heldElsewhere = `{"relative_path":"a.md","action":"rejected","reason":"Smrit already holds this as \"A\" (smrit.ai/d/DocHHHHHHHHHHHHHHHHHH). It is archived.","similar":[],
+		"match":{"document_id":"DocHHHHHHHHHHHHHHHHHH","title":"A","revision":2,"by":"text","matched_revision":2,"edited_since_import":false,"archived":true}}`
+	for space, where := range map[string]string{
+		"handbook": "in the space handbook, not in engineering",
+		"":         "in a space that is not known",
+	} {
+		f, srv := newImportFake(t)
+		f.previewBody, f.space = `{"items":[`+heldElsewhere+","+heldDiffers+`]}`, space
+		svc := setup(t, srv, prof("acme", orgID))
+		plan := writePlan(t, twoDocs, map[string]string{"a.md": "# A\n", "b.md": "# B\n"})
+		for _, extra := range [][]string{nil, {"--dry-run"}} {
+			_, out, _ := runCmd(t, svc, append([]string{"--json=false", "import", plan}, extra...)...)
+			for _, want := range []string{
+				"  document: smrit.ai/d/DocHHHHHHHHHHHHHHHHHH, " + where + "\n  archived: yes\nb.md",
+				"  document: smrit.ai/d/DocJJJJJJJJJJJJJJJJJJ, now at revision 4, " + where + "\n",
+				`"on_match": "new"`,
+			} {
+				if !strings.Contains(out, want) {
+					t.Errorf("%q %v lacks %q:\n%s", space, extra, want, out)
+				}
+			}
+			if strings.Contains(out, "overwrite") {
+				t.Errorf("%q %v offers overwrite:\n%s", space, extra, out)
+			}
+			_, out, _ = runCmd(t, svc, append([]string{"import", plan}, extra...)...)
+			if !strings.Contains(out, `"space":"`+space+`"`) || !strings.Contains(out, `"by":"text"`) || strings.Contains(out, "overwrite") {
+				t.Errorf("%s", out)
+			}
+		}
+	}
+}
+
+// Links left as they were written are work not done: exit 1, with the run
+// to resume when there is one and the plan fields to add when there is not.
+func TestImportLinksLeftExit1AndSayWhatToDo(t *testing.T) {
+	f, srv := newImportFake(t)
+	f.previewBody = `{"items":[` + heldSame + "," + strings.NewReplacer("a.md", "b.md", "DocH", "DocK").Replace(heldSame) + `]}`
+	svc := setup(t, srv, prof("acme", orgID))
+	plan := writePlan(t, twoDocs, map[string]string{"a.md": "# A\n\n[B](b.md)\n", "b.md": "# B\n"})
+	for _, extra := range [][]string{nil, {"--dry-run"}} {
+		code, out, errs := runCmd(t, svc, append([]string{"--json=false", "import", plan}, extra...)...)
+		if code != ExitPartial || !strings.Contains(out, "  links left as written: b.md\n") ||
+			!strings.Contains(out, `  to complete them, add to its plan entry: "on_match": "overwrite", "document_id": "DocHHHHHHHHHHHHHHHHHH", "base_revision": 2`+"\n") ||
+			!strings.Contains(errs, "1 document in Smrit has links left as they were written.") {
+			t.Fatalf("%v exit %d:\n%s\n%s", extra, code, out, errs)
+		}
+	}
+	// The run that made the document, stopped before its links.
+	id := "20261109T143005Z-a1b2c3"
+	dir, _ := state.Dir()
+	b, _ := os.ReadFile(plan)
+	h := sha256.Sum256(b)
+	root := filepath.Join(filepath.Dir(plan), "docs")
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		root = real
+	}
+	for _, root := range []string{root, filepath.Join(filepath.Dir(plan), "docs")} {
+		if err := state.SaveRun(dir, &state.Run{ID: id, Root: root, Org: state.Org{ID: orgID}, PlanSHA256: hex.EncodeToString(h[:]), Phase: state.PhaseLinks,
+			Entries: map[string]state.EntryState{"a.md": {Kind: "document", Status: state.StatusCreated, ID: "DocHHHHHHHHHHHHHHHHHH"}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, extra := range [][]string{nil, {"--dry-run"}} {
+		code, out, errs := runCmd(t, svc, append([]string{"import", plan}, extra...)...)
+		if code != ExitPartial || !strings.Contains(out, `"links_left":1,"resume":"`+id+`"`) || strings.Contains(out, "overwrite") ||
+			!strings.Contains(errs, "smrit import "+plan+" --resume "+id) {
+			t.Fatalf("%v exit %d:\n%s\n%s", extra, code, out, errs)
+		}
+	}
+}
+
+func TestImportNamesTheFileACopyRepeats(t *testing.T) {
+	f, srv := newImportFake(t)
+	f.previewBody = `{"items":[{"relative_path":"a.md","action":"create","slug":"a","type":"decision","title":"A"},` +
+		`{"relative_path":"b.md","action":"rejected","reason":"This file has the same text as a.md, which comes first in this import.","match":null}]}`
+	svc := setup(t, srv, prof("acme", orgID))
+	plan := writePlan(t, twoDocs, map[string]string{"a.md": "# A\n\nText.\n", "b.md": "# A\n\nText.\n"})
+	code, out, _ := runCmd(t, svc, "--json=false", "import", plan, "--dry-run")
+	if code != ExitOK || !strings.Contains(out, "b.md  document  exists  engineering: This file has the same text as a.md, so one document holds both.\n") {
+		t.Fatalf("exit %d: %s", code, out)
 	}
 }

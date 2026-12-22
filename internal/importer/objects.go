@@ -10,14 +10,12 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/smrit-ai/cli/internal/mcp"
 	"github.com/smrit-ai/cli/internal/plan"
-	"github.com/smrit-ai/cli/internal/scan"
 	"github.com/smrit-ai/cli/internal/server"
 	"github.com/smrit-ai/cli/internal/state"
 )
@@ -104,7 +102,7 @@ func (r *runner) object(e plan.Entry) error {
 	id, upload := "", ""
 	if prev.ID != "" && prev.SourceSHA256 == e.SHA256 {
 		id = prev.ID
-	} else if stored := r.storedObject(e, ctype); stored != "" {
+	} else if stored := r.past.object(e, ctype); stored != "" {
 		r.ix.ids[e.Path] = stored
 		r.record(e, state.EntryState{Kind: e.Kind, SourceSHA256: e.SHA256, Status: state.StatusUnchanged, ID: stored, Phase: r.st.Phase})
 		return nil
@@ -158,50 +156,6 @@ func (r *runner) object(e plan.Entry) error {
 	r.objectFailed(e, reason, id)
 	return nil
 }
-
-// storedObject is the id of the object a finished run of the same folder,
-// in the same organization, stored from e's exact bytes at e's path, with
-// the same scope and the same type, or "". An object of another scope or
-// type is not what the plan asks for now, so a new one is made. The newest
-// such run wins. The finished runs are read once per run.
-func (r *runner) storedObject(e plan.Entry, ctype string) string {
-	if r.stored == nil {
-		r.stored = map[storedKey]string{}
-		org := r.pr.org.ID
-		ids, _ := state.RunIDs(r.o.StateDir)
-		for _, id := range ids {
-			if org == "" || id == r.st.ID {
-				continue
-			}
-			run, err := state.LoadRun(r.o.StateDir, id)
-			if err != nil || run.Phase != state.PhaseFinished || run.Org.ID != org || filepath.Clean(run.Root) != filepath.Clean(r.p.Root) {
-				continue
-			}
-			planned := map[string]plan.PlanEntry{}
-			for _, pe := range run.Plan.Entries {
-				if _, seen := planned[pe.Path]; !seen && pe.Kind == scan.KindObject {
-					planned[pe.Path] = pe
-				}
-			}
-			for p, s := range run.Entries {
-				pe, ok := planned[p]
-				if !ok || s.Kind != scan.KindObject || !state.Done(s.Status) || s.ID == "" || s.SourceSHA256 == "" {
-					continue
-				}
-				mt, ok := objectType(plan.Entry{PlanEntry: pe})
-				if !ok {
-					continue
-				}
-				r.stored[storedKey{p, s.SourceSHA256, pe.Scope, mt}] = s.ID
-			}
-		}
-	}
-	return r.stored[storedKey{e.Path, e.SHA256, e.Scope, ctype}]
-}
-
-// storedKey is what an object must share with a plan entry to be reused:
-// path, source hash, scope and type.
-type storedKey struct{ path, sha, scope, mime string }
 
 // objectFailed keeps the id of an object whose bytes Smrit does not hold,
 // for a resume to finish it. It is no link target: a document refers only

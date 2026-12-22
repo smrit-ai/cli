@@ -10,19 +10,29 @@ import (
 	"github.com/smrit-ai/cli/internal/server"
 )
 
-// Held is the document in Smrit that kept a file from being imported, and
-// what the plan can say about it. Both are left out for any other file.
+// Held is what a report says of a file that was not written because its text
+// is already somewhere: the document in Smrit that has it, or that kept it
+// from being imported, and what the plan can say about it. All of it is left
+// out for any other file.
 type Held struct {
 	Match *HeldBy `json:"match,omitempty"`
+	// CopyOf is the file of this plan with the same text, imported in this
+	// one's place.
+	CopyOf string `json:"copy_of,omitempty"`
+	// LinksLeft are the plan's files the document in Smrit still names by
+	// path, though Smrit has them.
+	LinksLeft []string `json:"links_left,omitempty"`
 	// Choices are the fields to add to the file's plan entry, one set for
 	// each choice. Leaving the file out of the plan is the third.
 	Choices []Choice `json:"choices,omitempty"`
 }
 
-// HeldBy is a match and the document's address.
+// HeldBy is a match, the document's address and the space it is in, by its
+// slug. Space is empty when Smrit would not say.
 type HeldBy struct {
 	Match
-	Link string `json:"link"`
+	Link  string `json:"link"`
+	Space string `json:"space"`
 }
 
 // Choice is what a plan entry can say about a file Smrit already holds.
@@ -38,17 +48,24 @@ func (m *Match) identical() bool {
 	return m != nil && m.MatchedRevision != nil && *m.MatchedRevision == m.Revision
 }
 
-// held is a refusal's match with the document's link and the two choices.
+// heldBy is a match with the document's link. Its space is told later, by
+// whereabouts.
+func heldBy(m *Match) *HeldBy {
+	by := HeldBy{Match: *m, Link: documentLink(m.DocumentID)}
+	by.Title = plainSentence(m.Title)
+	return &by
+}
+
+// held is a refusal's match and the two choices.
 func held(m *Match) Held {
 	if m == nil {
 		return Held{}
 	}
-	by := HeldBy{Match: *m, Link: documentLink(m.DocumentID)}
-	by.Title = plainSentence(m.Title)
-	return Held{Match: &by, Choices: []Choice{
-		{OnMatch: plan.OnMatchNew},
-		{OnMatch: plan.OnMatchOverwrite, DocumentID: m.DocumentID, BaseRevision: m.Revision},
-	}}
+	return Held{Match: heldBy(m), Choices: []Choice{{OnMatch: plan.OnMatchNew}, overwriteOf(m)}}
+}
+
+func overwriteOf(m *Match) Choice {
+	return Choice{OnMatch: plan.OnMatchOverwrite, DocumentID: m.DocumentID, BaseRevision: m.Revision}
 }
 
 // documentLink is a document's address as Smrit writes it in a sentence.
@@ -75,10 +92,12 @@ func hashOf(b []byte) string {
 	return hex.EncodeToString(h[:])
 }
 
-// textHash is the hash of a document's text as Smrit compares it: without
-// its frontmatter and without the blank space around it.
-func textHash(b []byte) string {
-	const blank = " \t\r\n"
+// blank is what Smrit trims from both ends of a text before it compares.
+const blank = " \t\r\n"
+
+// textOf is a document's text as Smrit compares it: without its frontmatter
+// and without the blank space around it.
+func textOf(b []byte) []byte {
 	b = bytes.TrimPrefix(b, []byte("\xef\xbb\xbf"))
 	if first, rest, ok := bytes.Cut(b, []byte("\n")); ok && string(bytes.TrimRight(first, blank)) == "---" {
 		for at := rest; len(at) > 0; {
@@ -90,20 +109,7 @@ func textHash(b []byte) string {
 			at = after
 		}
 	}
-	return hashOf(bytes.Trim(b, blank))
+	return bytes.Trim(b, blank)
 }
 
-// copyOf is the earlier file of entries that e, refused for reason, repeats:
-// one with the same text, which the refusal names. Empty when e was refused
-// for anything else.
-func (ix *linkIndex) copyOf(e plan.Entry, reason string, entries []plan.Entry) string {
-	for _, first := range entries {
-		if first.Path == e.Path {
-			break
-		}
-		if first.Space == e.Space && ix.text[first.Path] == ix.text[e.Path] && strings.Contains(reason, first.Path) {
-			return first.Path
-		}
-	}
-	return ""
-}
+func textHash(b []byte) string { return hashOf(textOf(b)) }

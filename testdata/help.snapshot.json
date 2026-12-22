@@ -184,7 +184,7 @@
     },
     {
       "code": 1,
-      "meaning": "The command ran but some items failed or were skipped."
+      "meaning": "The command ran but some items failed, were skipped or were left unfinished."
     },
     {
       "code": 2,

@@ -43,7 +43,7 @@ go install github.com/smrit-ai/cli/cmd/smrit@latest
 2. An agent, or you, writes a plan: which files become documents, workbooks or objects, in which space, with which type.
 3. `smrit import <plan> --dry-run` shows what would happen, in your organization, and writes nothing.
 4. `smrit import <plan>` does it, and can be resumed if it stops part way.
-   A document Smrit already holds is not written again. A file that says what the document says today is reported as `exists`, and counts as done. A file that differs is refused, with the document's link and the two choices below.
+   A document Smrit already holds is not written again. A file that says what the document says today is reported as `exists`, and counts as done. So is a file with the same text as another one in the plan: one document holds both, and the report names the other file. A file that differs is refused, with the document's link and the two choices below.
 5. `smrit retire <run>` removes the originals that are now safely in Smrit, and only with `--apply`.
 
 ### When Smrit already holds a file
@@ -55,7 +55,13 @@ Without a choice, a file is imported only if Smrit does not hold it. To decide o
 | `"on_match": "new"` | It is imported as a new document beside the one already there. Take the field out afterwards: each new run of the plan makes another. |
 | `"on_match": "overwrite", "document_id": "...", "base_revision": N` | It becomes a new revision of that document, in the same space, unless the document has changed since revision N. The earlier text stays in its history. |
 
-The refusal prints both, filled in. A choice is for one file; there is none for a whole run. While an import runs, a document it wrote and a person then edited keeps the edit: the file is reported as failed. A server that does not take these fields yet refuses the files that carry them, and imports the rest as before.
+The refusal prints both, filled in, but `overwrite` only for a document in the space the file is planned for. A choice is for one file; there is none for a whole run. While an import runs, a document it wrote and a person then edited keeps the edit: the file is reported as failed. A server that does not take these fields yet refuses the files that carry them, and imports the rest as before.
+
+The same text is looked for in the whole organization, so an `exists` file may be in another space, or in an archived document, and nothing is then added to the space you planned. The report says which: `match` in the JSON has the document, its `space`, and whether it matched by `name` or by `text`.
+
+### When links are left as they were written
+
+A run that stops before its last step leaves documents whose links still name files of the folder. A fresh run finds those documents and writes nothing to them, so it exits 1 and names the run to carry on with `--resume`. When this machine has no such run, it prints the `overwrite` fields that complete them.
 
 ## What it will not do
 
@@ -76,7 +82,7 @@ The refusal prints both, filled in. A choice is for one file; there is none for 
 | Code | Meaning |
 |---|---|
 | 0 | The command did what was asked. |
-| 1 | The command ran but some items failed or were skipped. |
+| 1 | The command ran but some items failed, were skipped or were left unfinished. |
 | 2 | The command line was wrong: an unknown command or flag, or a missing argument. |
 | 3 | There is no usable sign in; run `smrit login`. |
 | 4 | The request was refused, by the server (permissions or limits) or by smrit (a folder it will not scan, or an import plan in which every entry not already in Smrit is refused). |

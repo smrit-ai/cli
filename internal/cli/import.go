@@ -39,7 +39,7 @@ func (o importOutput) String() string {
 		for _, s := range e.Similar {
 			fmt.Fprintf(&b, "  similar: %s (%s)\n", printable(s.Title), printable(s.Slug))
 		}
-		b.WriteString(heldLines(e.Held))
+		b.WriteString(heldLines(e.Held, e.Space, e.Action == importer.ActionExists))
 	}
 	fmt.Fprintf(&b, "%d would be created, %d updated, %d unchanged,%s %d refused. Nothing was written.",
 		o.WouldCreate, o.WouldUpdate, o.Unchanged, alreadyThere(o.Exists), o.Refused)
@@ -64,7 +64,7 @@ func (o runOutput) String() string {
 		if e.Error != "" {
 			line += ": " + printable(e.Error)
 		}
-		b.WriteString(line + "\n" + heldLines(e.Held))
+		b.WriteString(line + "\n" + heldLines(e.Held, e.Space, e.Status == state.StatusExists))
 	}
 	for _, l := range o.Links {
 		fmt.Fprintf(&b, "  link in %s to %s: %s\n", printable(l.Path), printable(l.Target), printable(l.Reason))
@@ -87,32 +87,69 @@ func alreadyThere(n int) string {
 	return fmt.Sprintf(" %d already in Smrit,", n)
 }
 
-// heldLines says which document kept a file out, and the fields that would
-// let it in, as they go into the plan.
-func heldLines(h importer.Held) string {
+// heldLines says which document has a file's text or kept it out, where it
+// is when that is not the space the file goes into, and the fields that would
+// change what happens, as they go into the plan. A file already in Smrit, in
+// the space it goes into, needs no more than its own line.
+func heldLines(h importer.Held, space string, exists bool) string {
 	m := h.Match
 	if m == nil {
 		return ""
 	}
-	yes := map[bool]string{true: "yes", false: "no"}
+	where := ""
+	switch {
+	case m.Space == "":
+		where = ", in a space that is not known"
+	case m.Space != space:
+		where = fmt.Sprintf(", in the space %s, not in %s", printable(m.Space), printable(space))
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "  document: %s, now at revision %d\n", printable(m.Link), m.Revision)
-	fmt.Fprintf(&b, "  edited in Smrit since it was imported: %s\n", yes[m.EditedSinceImport])
+	if !exists {
+		yes := map[bool]string{true: "yes", false: "no"}
+		fmt.Fprintf(&b, "  document: %s, now at revision %d%s\n", printable(m.Link), m.Revision, where)
+		fmt.Fprintf(&b, "  edited in Smrit since it was imported: %s\n", yes[m.EditedSinceImport])
+	} else if where != "" || m.Archived {
+		fmt.Fprintf(&b, "  document: %s%s\n", printable(m.Link), where)
+	}
 	if m.Archived {
 		b.WriteString("  archived: yes\n")
+	}
+	overwrite := "to overwrite that document"
+	if len(h.LinksLeft) > 0 {
+		overwrite = "to complete them"
+		fmt.Fprintf(&b, "  links left as written: %s\n", printable(strings.Join(h.LinksLeft, ", ")))
 	}
 	for _, c := range h.Choices {
 		if c.OnMatch == plan.OnMatchNew {
 			fmt.Fprintf(&b, "  to import it as a new document, add to its plan entry: \"on_match\": %q\n", c.OnMatch)
 			continue
 		}
-		fmt.Fprintf(&b, "  to overwrite that document, add to its plan entry: \"on_match\": %q, \"document_id\": %q, \"base_revision\": %d\n",
-			c.OnMatch, c.DocumentID, c.BaseRevision)
-	}
-	if m.By != "name" {
-		b.WriteString("  overwrite works only on a document in the space the file is imported into\n")
+		fmt.Fprintf(&b, "  %s, add to its plan entry: \"on_match\": %q, \"document_id\": %q, \"base_revision\": %d\n",
+			overwrite, c.OnMatch, c.DocumentID, c.BaseRevision)
 	}
 	return b.String()
+}
+
+// unfinishedExit is code, or 1 when it was 0 and documents in Smrit have
+// links into the plan left as they were written. It says how to complete
+// them.
+func unfinishedExit(env *Env, planPath string, un importer.Unfinished, code int) int {
+	if un.LinksLeft == 0 {
+		return code
+	}
+	have := "1 document in Smrit has"
+	if un.LinksLeft > 1 {
+		have = fmt.Sprintf("%d documents in Smrit have", un.LinksLeft)
+	}
+	next := "To complete them, add to the plan what the report gives for each, or edit the document in Smrit."
+	if un.Resume != "" {
+		next = fmt.Sprintf("To complete them, run smrit import %s --resume %s", printable(planPath), un.Resume)
+	}
+	fmt.Fprintf(env.Stderr, "%s links left as they were written. %s\n", have, next)
+	if code == ExitOK {
+		return ExitPartial
+	}
+	return code
 }
 
 // blankRows says how many blank CSV rows were left out, if any.
@@ -159,12 +196,15 @@ func importCommand(s *Services) Command {
 				return code
 			}
 			if dry {
-				rep, err := importer.DryRun(ctx, importer.Input{Plan: p, MCP: c, Route: &importer.Route{MCP: c}})
+				// Runs are only read here. Without them the report is the same,
+				// but for the run to resume and the ids of objects and workbooks.
+				dir, _ := state.Dir()
+				rep, err := importer.DryRun(ctx, importer.Input{Plan: p, MCP: c, Route: &importer.Route{MCP: c}, StateDir: dir, PlanSHA256: planHash})
 				if err != nil {
 					return importError(env, err)
 				}
 				env.Result(importOutput{rep})
-				return refusedExit(rep.Refused, 0, len(rep.Entries)-rep.Exists)
+				return unfinishedExit(env, args[0], rep.Unfinished, refusedExit(rep.Refused, 0, len(rep.Entries)-rep.Exists))
 			}
 			dir, err := state.Ensure()
 			if err != nil {
@@ -189,7 +229,7 @@ func importCommand(s *Services) Command {
 				return code
 			}
 			env.Result(runOutput{rep})
-			return refusedExit(rep.Refused, rep.Failed+rep.Skipped, len(rep.Entries)-rep.Exists)
+			return unfinishedExit(env, args[0], rep.Unfinished, refusedExit(rep.Refused, rep.Failed+rep.Skipped, len(rep.Entries)-rep.Exists))
 		},
 	}
 }

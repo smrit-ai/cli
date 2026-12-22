@@ -3,6 +3,7 @@ package importer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -82,6 +83,7 @@ type RunReport struct {
 	Failed    int           `json:"failed"`
 	Refused   int           `json:"refused"`
 	Skipped   int           `json:"skipped"`
+	Unfinished
 }
 
 // Sentences of a run.
@@ -106,9 +108,8 @@ type runner struct {
 	// findings are each document's link findings from its last rewrite.
 	findings map[string][]LinkFinding
 	mapError string
-	// stored is each object finished runs of this folder hold, by path,
-	// source hash, scope and type; nil until the first object needs it.
-	stored map[storedKey]string
+	// past are this folder's other runs on this machine.
+	past past
 }
 
 // Run imports a plan: objects, documents, workbooks, a second pass for the
@@ -126,6 +127,7 @@ func Run(ctx context.Context, p plan.Plan, o RunOptions) (RunReport, error) {
 	}
 	r := &runner{ctx: ctx, o: o, p: p, pr: pr, out: make([]RunEntry, len(p.Entries)),
 		findings: map[string][]LinkFinding{}, ix: newLinkIndex(pr)}
+	r.ix.readTexts(pr.entries)
 	unlock, err := r.begin()
 	if err != nil {
 		return rep, err
@@ -135,8 +137,9 @@ func Run(ctx context.Context, p plan.Plan, o RunOptions) (RunReport, error) {
 	if o.Began != nil {
 		o.Began(pr.org, r.st.ID)
 	}
+	r.past = pastRuns(o.StateDir, pr.org.ID, p.Root, r.st.ID)
 	err = r.all()
-	return r.report(rep), err
+	return r.report(rep, err == nil), err
 }
 
 func (r *runner) all() error {
@@ -204,9 +207,11 @@ func (r *runner) all() error {
 // files whose links that changes, as the dry run does, then commits each
 // batch with its links rewritten.
 func (r *runner) documents() error {
+	r.past.link(r.pr.entries, r.ix)
 	var todo []plan.Entry
 	for _, e := range r.docs {
 		if r.alreadyDone(e) {
+			r.ix.done[e.Path] = true
 			continue
 		}
 		todo = append(todo, e)
@@ -219,7 +224,7 @@ func (r *runner) documents() error {
 	if err != nil {
 		return err
 	}
-	var alive []plan.Entry
+	var alive, copies []plan.Entry
 	for _, x := range res {
 		e := x.Entry
 		if x.Refused != "" {
@@ -228,6 +233,10 @@ func (r *runner) documents() error {
 		}
 		o := &r.out[e.Index]
 		fillFromPreview(&o.Type, &o.Slug, &o.Title, &o.TypeFrom, &o.Similar, x.Item)
+		if r.ix.same[e.Path] != "" {
+			copies = append(copies, e)
+			continue
+		}
 		switch action, reason := previewAction(x.Item); action {
 		case ActionExists:
 			r.exists(e, x.Item.Match, reason, x.SHA256, x.Unlinked)
@@ -241,10 +250,8 @@ func (r *runner) documents() error {
 	if err := r.save(); err != nil {
 		return err
 	}
-	for _, batch := range Batches(alive) {
-		if err := r.commit(batch); err != nil {
-			return err
-		}
+	if err := r.send(alive, copies); err != nil {
+		return err
 	}
 	// What is still pending did not get an id: a link to it stays as written.
 	clear(r.ix.pending)
@@ -286,7 +293,13 @@ func (r *runner) linkPass() error {
 			return err
 		}
 	}
-	return nil
+	for _, e := range r.docs {
+		if first := r.out[e.Index].CopyOf; first != "" && !r.here(first) {
+			r.record(e, state.EntryState{Kind: e.Kind, SourceSHA256: e.SHA256, Status: state.StatusFailed, Error: fmt.Sprintf(copyLost, capRunes(first)), Phase: r.st.Phase})
+			r.out[e.Index].CopyOf = ""
+		}
+	}
+	return r.save()
 }
 
 // heldLinks reports the links of a document that was already in Smrit. Its
@@ -301,6 +314,9 @@ func (r *runner) heldLinks(e plan.Entry, s state.EntryState) error {
 		if id, _ := r.ix.target(l.Resolved); id != "" && !l.External && slices.Contains(s.Unlinked, l.Resolved) {
 			stay = append(stay, LinkFinding{Path: e.Path, Target: capRunes(l.Target),
 				Reason: "Smrit already holds this file with this link as it was written, and nothing was written to it."})
+			if left := &r.out[e.Index].LinksLeft; !slices.Contains(*left, l.Resolved) {
+				*left = append(*left, l.Resolved)
+			}
 		}
 	}
 	if stay == nil {
@@ -366,7 +382,7 @@ func (r *runner) recover(es []plan.Entry) ([]plan.Entry, error) {
 			if status == state.StatusCreated && e.OnMatch == plan.OnMatchOverwrite {
 				status = state.StatusUpdated
 			}
-			found[e.Path] = true
+			found[e.Path], r.ix.done[e.Path] = true, true
 			r.ix.ids[e.Path] = m.DocumentID
 			if status == state.StatusExists {
 				_, reason := previewAction(items[e.Path])
@@ -514,10 +530,7 @@ func (r *runner) commit(batch []plan.Entry) error {
 		case it.Match != nil:
 			r.refuseHeld(e, msg, it.Match)
 		default:
-			r.fail(e, msg)
-			if first := r.ix.copyOf(e, msg, sent); first != "" {
-				r.ix.same[e.Path] = first
-			}
+			r.fail(e, r.ix.explain(e, msg))
 		}
 	}
 	if len(refused) > 0 {
@@ -555,6 +568,8 @@ func (r *runner) exists(e plan.Entry, m *Match, reason, sha string, unlinked []s
 	status := state.StatusExists
 	if prev := r.st.Entries[e.Path]; state.Done(prev.Status) && prev.ID == m.DocumentID {
 		status, reason = prev.Status, ""
+	} else {
+		r.out[e.Index].Match = heldBy(m)
 	}
 	r.ix.ids[e.Path] = m.DocumentID
 	delete(r.ix.pending, e.Path)
@@ -611,7 +626,29 @@ func (r *runner) record(e plan.Entry, s state.EntryState) {
 	o.Status, o.ID, o.Error = s.Status, s.ID, s.Error
 }
 
-func (r *runner) report(rep RunReport) RunReport {
+// report is the run as it stands. whole is false when the run stopped, and
+// then Smrit is asked nothing more.
+func (r *runner) report(rep RunReport, whole bool) RunReport {
+	at, files := map[string]*RunEntry{}, []placed{}
+	for i := range r.out {
+		at[r.out[i].Path] = &r.out[i]
+	}
+	for i := range r.out {
+		o := &r.out[i]
+		if first := at[o.CopyOf]; first != nil && o.CopyOf != "" {
+			if o.Match = first.Match; o.Match == nil {
+				revision := r.st.Entries[first.Path].Revision
+				o.Match = heldBy(&Match{DocumentID: first.ID, Title: first.Title, Revision: revision, By: "text", MatchedRevision: &revision})
+				o.Match.Space = first.Space
+			}
+		}
+		files = append(files, placed{path: o.Path, space: o.Space, held: &o.Held})
+	}
+	var ask Tools
+	if whole {
+		ask = r.o.MCP
+	}
+	rep.Unfinished = whereabouts(r.ctx, ask, r.pr.spaces, files, func(left map[string]string) string { return r.past.resumable(r.o.PlanSHA256, left) })
 	rep.Map, rep.MapError = r.st.Map, r.mapError
 	rep.Entries = r.out
 	rep.Links = []LinkFinding{}

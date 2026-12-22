@@ -60,6 +60,15 @@ type Report struct {
 	WouldUpdate  int           `json:"would_update"`
 	Unchanged    int           `json:"unchanged"`
 	Exists       int           `json:"exists"`
+	Unfinished
+}
+
+// Unfinished says how many documents Smrit holds with links into the plan
+// left as they were written, and the earlier run that can complete them,
+// when this machine has it.
+type Unfinished struct {
+	LinksLeft int    `json:"links_left"`
+	Resume    string `json:"resume,omitempty"`
 }
 
 // Tools is the MCP side the dry run needs.
@@ -80,12 +89,18 @@ type Input struct {
 	Route Previewer
 	// Scan runs the rescan of the plan's root; nil means scan.Run.
 	Scan func(ctx context.Context, root string) (scan.Result, error)
+	// StateDir and PlanSHA256 are as in RunOptions. The dry run only reads
+	// there, to tell which earlier run made what the plan names. Both may be
+	// empty.
+	StateDir   string
+	PlanSHA256 string
 }
 
 // prepared is a plan checked against a scan made now and the spaces the
 // caller can see: what the dry run and the real run both start from.
 type prepared struct {
 	org      Org
+	spaces   []plan.Space
 	res      scan.Result
 	entries  []plan.Entry
 	refusals []plan.Refusal
@@ -110,7 +125,7 @@ func prepare(ctx context.Context, p plan.Plan, tools Tools, scanFn func(ctx cont
 	if json.Unmarshal(raw, &sp) != nil {
 		return pr, errors.New("Smrit sent an answer this CLI cannot read.")
 	}
-	pr.org = sp.Org
+	pr.org, pr.spaces = sp.Org, sp.Spaces
 	names, err := tools.ListTools(ctx)
 	if err != nil {
 		return pr, err
@@ -288,23 +303,33 @@ func previewAll(ctx context.Context, route Previewer, docs []plan.Entry, ix *lin
 		all = append(all, res...)
 	}
 	at := map[string]int{}
-	var order []plan.Entry
 	for i, x := range all {
 		at[x.Entry.Path] = i
-		order = append(order, x.Entry)
 		ix.text[x.Entry.Path] = x.text
 	}
 	for _, x := range all {
-		ix.learn(x, order)
+		ix.learn(x)
 	}
+	ix.settle(all)
 	// Each round but the last gives a file an id, so this many are enough.
 	for range docs {
 		var again []plan.Entry
 		for i, x := range all {
-			action, _ := previewAction(x.Item)
+			action, reason := previewAction(x.Item)
 			path := x.Entry.Path
-			if x.Refused != "" || action == ActionExists || !ix.linksIntoPlan(path) ||
-				(action == ActionRefused && x.Item.Match == nil && ix.same[path] == "") {
+			if x.Refused != "" || action == ActionExists || ix.same[path] != "" {
+				continue
+			}
+			alone := false
+			if action == ActionRefused && x.Item.Match == nil {
+				// Refused for repeating a file that is itself refused since, it
+				// is asked about again.
+				first := ix.repeats(x.Entry, reason)
+				if alone = first != "" && ix.says[first] == ix.says[path]; !alone {
+					continue
+				}
+			}
+			if !alone && !ix.linksIntoPlan(path) {
 				continue
 			}
 			data, err := readExact(x.Entry)
@@ -312,7 +337,7 @@ func previewAll(ctx context.Context, route Previewer, docs []plan.Entry, ix *lin
 				all[i].Refused = err.Error()
 				continue
 			}
-			if body, _, _ := rewriteLinks(data, path, ix); hashOf(body) != x.SHA256 {
+			if body, _, _ := rewriteLinks(data, path, ix); alone || hashOf(body) != x.SHA256 {
 				again = append(again, x.Entry)
 			}
 		}
@@ -344,32 +369,33 @@ func previewAll(ctx context.Context, route Previewer, docs []plan.Entry, ix *lin
 			ix.text[x.Entry.Path] = x.text
 		}
 		for _, x := range changed {
-			ix.learn(x, order)
+			ix.learn(x)
+		}
+		ix.settle(all)
+	}
+	for i, x := range all {
+		if action, reason := previewAction(x.Item); x.Refused == "" && action == ActionRefused && x.Item.Match == nil && ix.same[x.Entry.Path] == "" {
+			all[i].Item.Reason = ix.explain(x.Entry, reason)
 		}
 	}
 	return all, nil
 }
 
 // learn takes from a file's preview the id a link to it becomes, or that it
-// will have one, or the file that stands in for it.
-func (ix *linkIndex) learn(x previewed, order []plan.Entry) {
+// will have one.
+func (ix *linkIndex) learn(x previewed) {
 	path := x.Entry.Path
 	delete(ix.pending, path)
-	delete(ix.same, path)
 	if x.Refused != "" {
 		return
 	}
-	action, reason := previewAction(x.Item)
+	action, _ := previewAction(x.Item)
 	switch {
 	case x.Item.Match != nil:
 		ix.ids[path] = x.Item.Match.DocumentID
 	case action == ActionCreate:
 		delete(ix.ids, path)
 		ix.pending[path] = true
-	case action == ActionRefused:
-		if first := ix.copyOf(x.Entry, reason, order); first != "" {
-			ix.same[path] = first
-		}
 	case x.Item.DocumentID != "":
 		ix.ids[path] = x.Item.DocumentID
 	}
@@ -439,7 +465,11 @@ func DryRun(ctx context.Context, in Input) (Report, error) {
 			}
 		}
 	}
-	res, err := previewAll(ctx, in.Route, docs, newLinkIndex(pr))
+	ix := newLinkIndex(pr)
+	ix.readTexts(pr.entries)
+	past := pastRuns(in.StateDir, pr.org.ID, in.Plan.Root, "")
+	past.link(pr.entries, ix)
+	res, err := previewAll(ctx, in.Route, docs, ix)
 	if err != nil {
 		return rep, err
 	}
@@ -455,10 +485,32 @@ func DryRun(ctx context.Context, in Input) (Report, error) {
 		if it.Match != nil {
 			r.ID = it.Match.DocumentID
 		}
-		if r.Action == ActionRefused {
+		switch first := ix.same[x.Entry.Path]; {
+		case first != "":
+			r.Action, r.Reason, r.CopyOf, r.ID = ActionExists, ix.copyReason(x.Entry.Path, first), first, ""
+		case r.Action == ActionExists:
+			r.Match = heldBy(it.Match)
+			for _, to := range x.Unlinked {
+				id, via := ix.target(to)
+				if id != "" || ix.pending[to] || ix.pending[via] || ix.kind[to] != scan.KindDocument {
+					r.LinksLeft = append(r.LinksLeft, to)
+				}
+			}
+		case r.Action == ActionRefused:
 			r.Held = held(it.Match)
 		}
 	}
+	at, files := map[string]*ReportEntry{}, []placed{}
+	for i := range out {
+		at[out[i].Path] = &out[i]
+	}
+	for i := range out {
+		if first := at[out[i].CopyOf]; first != nil && out[i].CopyOf != "" {
+			out[i].ID, out[i].Match = first.ID, first.Match
+		}
+		files = append(files, placed{path: out[i].Path, space: out[i].Space, held: &out[i].Held})
+	}
+	rep.Unfinished = whereabouts(ctx, in.MCP, pr.spaces, files, func(left map[string]string) string { return past.resumable(in.PlanSHA256, left) })
 	for _, r := range out {
 		switch r.Action {
 		case ActionRefused:

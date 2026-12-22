@@ -39,7 +39,7 @@ type helpDoc struct {
 // exitMeanings is the documented meaning of each exit code, in code order.
 var exitMeanings = []helpExit{
 	{ExitOK, "The command did what was asked."},
-	{ExitPartial, "The command ran but some items failed or were skipped."},
+	{ExitPartial, "The command ran but some items failed, were skipped or were left unfinished."},
 	{ExitUsage, "The command line was wrong: an unknown command or flag, or a missing argument."},
 	{ExitNotSignedIn, "There is no usable sign in; run smrit login."},
 	{ExitRefused, "The request was refused: by the server, for example because of permissions or limits, or by smrit, for example a folder scan will not read, or an import plan in which every entry not already in Smrit is refused."},

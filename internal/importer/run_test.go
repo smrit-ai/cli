@@ -31,19 +31,23 @@ import (
 // named as a document it imported writes over it and the same bytes answer
 // unchanged, or, with choices set, the one that refuses what it holds.
 type storeFake struct {
-	choices  bool
-	mu       sync.Mutex
-	docs     map[string]*fakeDoc // by slug
-	nextID   int
-	previews []received
-	commits  []received
-	calls    []fakeCall
+	choices bool
+	// hideSpace leaves the space out of a document's metadata.
+	hideSpace bool
+	mu        sync.Mutex
+	docs      map[string]*fakeDoc // by slug
+	nextID    int
+	previews  []received
+	commits   []received
+	calls     []fakeCall
 	// tamper names paths whose received_sha256 comes back wrong.
 	tamper map[string]bool
 	// failOnce names paths whose first commit fails with that sentence.
 	failOnce map[string]string
 	// onCommit runs at the start of every commit request.
 	onCommit func()
+	// deaf answers every commit 500 and writes nothing.
+	deaf bool
 	// loseAnswer names paths whose next commit is written but answered 500,
 	// as if the answer were lost on the way back.
 	loseAnswer map[string]bool
@@ -176,7 +180,10 @@ func (f *storeFake) mcp(w http.ResponseWriter, r *http.Request) {
 			refuse("not found")
 			return
 		}
-		meta := map[string]any{"document_id": d.ID, "title": d.Title, "revision": d.Revisions}
+		meta := map[string]any{"document_id": d.ID, "title": d.Title, "revision": d.Revisions, "space_id": d.Space}
+		if f.hideSpace {
+			delete(meta, "space_id")
+		}
 		if wbs := f.ext.workbooksOf(d.ID); len(wbs) > 0 {
 			meta["workbooks"] = wbs
 		}
@@ -206,6 +213,10 @@ func (f *storeFake) route(w http.ResponseWriter, r *http.Request) {
 	commit := strings.HasSuffix(r.URL.Path, "/import")
 	if commit && f.onCommit != nil {
 		f.onCommit()
+	}
+	if commit && f.deaf {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()

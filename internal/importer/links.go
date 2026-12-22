@@ -26,9 +26,16 @@ type linkIndex struct {
 	ids map[string]string
 	// pending are documents that will get an id later in this run.
 	pending map[string]bool
-	// same are files refused as copies, by path, each with the file of the
-	// same text imported in its place.
+	// same are the copies, by path, each with the file of the same text
+	// imported in its place.
 	same map[string]string
+	// docs are the plan's documents in its order, space where each goes, and
+	// says the hash of each one's text with its links complete, when it has
+	// a text a copy could share. done are those Smrit holds from this run.
+	docs  []string
+	space map[string]string
+	says  map[string]string
+	done  map[string]bool
 	// text is each file's text hash, as last previewed or sent.
 	text map[string]string
 	// exists are the files the rescan found.
@@ -41,6 +48,7 @@ type linkIndex struct {
 func newLinkIndex(pr prepared) *linkIndex {
 	ix := &linkIndex{kind: map[string]string{}, ids: map[string]string{}, pending: map[string]bool{},
 		same: map[string]string{}, text: map[string]string{},
+		space: map[string]string{}, says: map[string]string{}, done: map[string]bool{},
 		exists: map[string]bool{}, links: map[string][]scan.Link{}}
 	for _, f := range pr.res.Files {
 		ix.exists[f.Path] = true
@@ -64,7 +72,7 @@ func (ix *linkIndex) linksIntoPlan(path string) bool {
 }
 
 // target is the id a link to path becomes, and the file it really points at
-// when path was refused as a copy of that one.
+// when path is a copy of that one.
 func (ix *linkIndex) target(path string) (id, via string) {
 	if id = ix.ids[path]; id == "" {
 		via = ix.same[path]

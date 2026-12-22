@@ -509,7 +509,7 @@ func TestTwoOverwritesOfOneDocument(t *testing.T) {
 	}
 }
 
-// Of two files with one text the second is refused. A link to it goes to
+// Of two files with one text only the first is written. A link to it goes to
 // the first, which says the same, and the report says so.
 func TestLinkToACopyGoesToTheFirst(t *testing.T) {
 	root := t.TempDir()
@@ -520,7 +520,7 @@ func TestLinkToACopyGoesToTheFirst(t *testing.T) {
 	write(t, root, "copy.md", "# Same\n\nOne text.\n\n")
 	rep := mustRun(t, p, f.opts(t.TempDir()))
 	c := entryOf(t, rep, "copy.md")
-	if c.Status != state.StatusRefused || !strings.Contains(c.Error, "same text as first.md") {
+	if c.Status != state.StatusExists || !strings.Contains(c.Error, "same text as first.md") {
 		t.Fatalf("%+v", c)
 	}
 	if want := "# A\n\nSee [copy](smrit:d:" + f.doc("first").ID + ").\n"; f.doc("a").Body != want {
